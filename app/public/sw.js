@@ -1,6 +1,7 @@
-const CORE = 'pinset-core-v11';
+const CORE = 'pinset-core-v12';
 const DATA = 'pinset-data-v1'; // 문항 데이터·이미지 묶음 (버전을 올려도 지우지 않음)
 const PRE = ['./', 'index.html', 'books.json', 'tailwind.css', 'fonts.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+  'pdfjs/pdf.min.mjs', 'pdfjs/pdf.worker.min.mjs',   // PDF 해설용 (글꼴·문자표 cmaps/standard_fonts 는 처음 쓸 때 저장)
   'fonts/Pretendard-Regular.woff2', 'fonts/Pretendard-Medium.woff2', 'fonts/Pretendard-SemiBold.woff2', 'fonts/Pretendard-Bold.woff2', 'fonts/Pretendard-ExtraBold.woff2'];
 
 self.addEventListener('install', (e) => {

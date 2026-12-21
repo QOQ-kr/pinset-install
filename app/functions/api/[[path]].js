@@ -45,6 +45,11 @@ const Q_FILE_KEEP_DAYS = 30;          // 답변 완료 후 첨부를 보관하�
 const SHARE_DAYS = 30;                // 공유 링크 유효 기간
 const SHARE_MAX_BYTES = 1500000;
 const IMG_TYPES = ['image/webp', 'image/jpeg', 'image/png'];
+const BOOK_FILE_MAX_BYTES = 1800000;  // 교재 문제·해설 파일 1개 (D1 한 줄 한도 약 2MB 안쪽)
+// 해설은 이미지(jpg/png/webp) 또는 PDF. PDF는 서버에서 열어 보지 않고 그대로 저장하며, 화면 그리기·글자 추출은 브라우저(pdf.js)가 합니다.
+const isPdf = (buf) => { const b = new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)); for (let i = 0; i + 4 < b.length; i++) if (b[i] === 0x25 && b[i + 1] === 0x50 && b[i + 2] === 0x44 && b[i + 3] === 0x46 && b[i + 4] === 0x2d) return true; return false; };
+// 사이트 파일에 들어 있는 "기본 포함" 교재의 해설을 관리자가 새로 올리면 images 표에 저장하고, 어떤 문항이 바뀌었는지는 settings 의 xov:<교재> 에 {문항ID: {f:"pdf"|"img", v:올린시각}} 로 적어 둡니다.
+const okJsonKey = (s) => okItem(s) && !/["\u0000-\u001f]/.test(s);
 let _tablesReady = false;
 async function ensureTables(db) {
   if (_tablesReady) return;
@@ -153,7 +158,10 @@ export async function onRequest({ request, env }) {
     const r = await db.prepare('SELECT id, title, scheme, units, cnt, created FROM books ORDER BY created').all();
     const hs = await db.prepare("SELECT v FROM settings WHERE k = 'hidden'").first();
     const rs = await db.prepare("SELECT v FROM settings WHERE k = 'removed'").first();
-    return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [], removed: rs ? JSON.parse(rs.v) : [] });
+    const xr = await db.prepare("SELECT k, v FROM settings WHERE k LIKE 'xov:%'").all();
+    const xov = {};
+    for (const x of xr.results) { try { xov[x.k.slice(4)] = JSON.parse(x.v); } catch (_) {} }
+    return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [], removed: rs ? JSON.parse(rs.v) : [], xov });
   }
   if (p[0] === 'books' && p[2] === 'items' && m === 'GET') {
     const r = await db.prepare('SELECT data FROM book_items WHERE book_id = ? ORDER BY ord').bind(p[1]).all();
@@ -163,7 +171,7 @@ export async function onRequest({ request, env }) {
     const r = await db.prepare('SELECT type, data FROM images WHERE book_id = ? AND kind = ? AND item_id = ?').bind(p[1], p[2], p[3]).first();
     if (!r) return new Response('not found', { status: 404 });
     const bytes = r.data instanceof ArrayBuffer ? new Uint8Array(r.data) : Uint8Array.from(r.data);
-    return new Response(bytes, { headers: { 'content-type': r.type, 'cache-control': 'private, max-age=86400' } });
+    return new Response(bytes, { headers: { 'content-type': r.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' } });
   }
 
   // ---- state (own)
@@ -399,11 +407,28 @@ export async function onRequest({ request, env }) {
     if (p[1] === 'img' && p.length === 5 && m === 'PUT') {
       const [, , bookId, kind, itemId] = p;
       if (!okId(bookId) || !['prob', 'expl'].includes(kind) || !okItem(itemId)) return ERR(400, '잘못된 요청입니다.');
+      const ct = (request.headers.get('content-type') || '').split(';')[0].trim();
       const buf = await request.arrayBuffer();
-      if (!buf.byteLength || buf.byteLength > 1800000) return ERR(413, '이미지가 비었거나 너무 큽니다.');
-      const type = ['image/jpeg', 'image/png', 'image/webp'].includes(request.headers.get('content-type')) ? request.headers.get('content-type') : 'image/jpeg';
-      await db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf).run();
-      return J({ ok: true });
+      const pdf = ct === 'application/pdf';
+      if (!buf.byteLength) return ERR(400, '파일이 비어 있습니다.');
+      if (buf.byteLength > BOOK_FILE_MAX_BYTES) return ERR(413, pdf ? 'PDF가 1.8MB보다 큽니다. 문항별로 나누거나 용량을 줄여 다시 올려 주세요.' : '이미지가 너무 큽니다.');
+      if (pdf && (kind !== 'expl' || !isPdf(buf))) return ERR(400, kind !== 'expl' ? 'PDF는 해설에만 올릴 수 있습니다.' : 'PDF 파일이 아닙니다.');
+      const type = pdf ? 'application/pdf' : (IMG_TYPES.includes(ct) ? ct : 'image/jpeg');
+      const fmt = pdf ? 'pdf' : 'img';
+      const ver = Date.now();   // 같은 문항 해설을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
+      const bk = await db.prepare('SELECT id FROM books WHERE id = ?').bind(bookId).first();
+      const st = [db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf)];
+      if (bk) {
+        // 업로드 교재: 문항 정보에 "해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지 해설과 PDF 해설이 섞여도 됨)
+        st.push(kind === 'expl'
+          ? db.prepare("UPDATE book_items SET data = json_set(data, '$.he', 1, '$.ef', ?, '$.ev', ?) WHERE book_id = ? AND item_id = ?").bind(fmt, ver, bookId, itemId)
+          : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1) WHERE book_id = ? AND item_id = ?").bind(bookId, itemId));
+      } else if (kind === 'expl') {
+        if (!okJsonKey(itemId)) return ERR(400, '문항 ID에 쓸 수 없는 글자가 있습니다.');
+        st.push(db.prepare("INSERT INTO settings (k, v) VALUES (?, json_object(?, json_object('f', ?, 'v', ?))) ON CONFLICT(k) DO UPDATE SET v = json_set(v, ?, json_object('f', ?, 'v', ?))").bind('xov:' + bookId, itemId, fmt, ver, '$."' + itemId + '"', fmt, ver));
+      }
+      await db.batch(st);
+      return J({ ok: true, fmt });
     }
     if (p[1] === 'books' && p[2] && !p[3] && m === 'DELETE') {
       await db.batch([
@@ -412,6 +437,7 @@ export async function onRequest({ request, env }) {
         db.prepare('DELETE FROM shares WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]), db.prepare('DELETE FROM q_files WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]),
         db.prepare('DELETE FROM questions WHERE book_id = ?').bind(p[2]),
         db.prepare('DELETE FROM books WHERE id = ?').bind(p[2]),
+        db.prepare('DELETE FROM settings WHERE k = ?').bind('xov:' + p[2]),
       ]);
       // 사이트 파일에 들어 있는 "기본 포함" 교재는 파일 자체를 서버에서 지울 수 없으므로, 삭제 목록에 올려 모든 화면에서 치웁니다.
       if (url.searchParams.get('hosted') === '1' && okId(p[2])) {

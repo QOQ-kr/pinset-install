@@ -1,0 +1,4 @@
+# 설치하면 생기는 운영 정보·캐시 (공개 저장소에 올리지 않음)
+app/pinset-install-info.json
+app/.wrangler/
+node_modules/
