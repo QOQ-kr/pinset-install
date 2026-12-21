@@ -2333,82 +2333,128 @@
       `;
     }
 
-    async function offlineNeeded() {
-      const urls = new Set(['/api/books']);
-      for (const b of HOSTED_BOOKS.filter(bookShown)) {
-        urls.add(b.dir + '/data.json');
-        (await getBookItems(b.id)).forEach(i => { if (i.pk) urls.add(i.pk); if (i.xo) urls.add(srvFileUrl(b.id, 'expl', i.id, i)); else if (i.ek) urls.add(i.ek); });
+    /* ---- 오프라인 저장: 교재별로 골라서 받고 지웁니다 ---- */
+    const OFF_CACHE = 'pinset-data-v1';   // sw.js 의 DATA 와 같은 이름
+    const offAbs = (u) => new URL(u, location.origin + '/').href;
+    let offJob = null;                    // 저장 중: { bookId, done, total, stop }
+    const offBooks = () => [...HOSTED_BOOKS, ...CLOUD_BOOKS].filter(bookShown);
+    // 한 교재를 오프라인으로 쓰는 데 필요한 주소. list = 문항 목록, files = 문제·해설 파일
+    async function offlineUrls(b) {
+      const items = await getBookItems(b.id), files = new Set();
+      if (!b.cloud) {
+        items.forEach(i => { if (i.pk) files.add(i.pk); if (i.xo) files.add(srvFileUrl(b.id, 'expl', i.id, i)); else if (i.ek) files.add(i.ek); });
+        return { list: b.dir + '/data.json', files: [...files] };
       }
-      for (const b of CLOUD_BOOKS.filter(bookShown)) {
-        urls.add(`/api/books/${encodeURIComponent(b.id)}/items`);
-        (await getBookItems(b.id)).forEach(i => {
-          if (i.has_prob) urls.add(`/api/img/${encodeURIComponent(b.id)}/prob/${encodeURIComponent(i.id)}`);
-          if (i.has_expl) urls.add(srvFileUrl(b.id, 'expl', i.id, i));
-        });
-      }
-      return [...urls];
+      items.forEach(i => {
+        if (i.has_prob) files.add(srvFileUrl(b.id, 'prob', i.id, i));
+        if (i.has_expl) files.add(srvFileUrl(b.id, 'expl', i.id, i));
+      });
+      return { list: `/api/books/${encodeURIComponent(b.id)}/items`, files: [...files] };
     }
-    async function updateOfflineStatus(progress) {
-      const el = document.getElementById('offline-card');
-      if (!el) return;
-      if (!('serviceWorker' in navigator) || !window.caches) { el.innerHTML = '이 브라우저는 오프라인 저장을 지원하지 않습니다.'; return; }
+    const offlineHave = async () => new Set((await (await caches.open(OFF_CACHE)).keys()).map(r => r.url));
+    const offJobText = () => `저장 중 ${offJob.done}/${offJob.total} · 화면을 닫지 마세요.`;
+    async function updateOfflineStatus() {
+      if (!document.getElementById('offline-card')) return;
+      const show = (h) => { const el = document.getElementById('offline-card'); if (el) el.innerHTML = h; };
+      if (!('serviceWorker' in navigator) || !window.caches) { show('이 브라우저는 오프라인 저장을 지원하지 않습니다.'); return; }
       try {
-        const need = await offlineNeeded();
-        const cache = await caches.open('pinset-data-v1');
-        const have = new Set((await cache.keys()).map(r => new URL(r.url).pathname));
-        const done = need.filter(u => have.has(new URL(u, location.origin + '/').pathname)).length;
-        const all = done >= need.length && need.length > 0;
-        el.innerHTML = `<div class="flex items-center justify-between gap-2">
-          <div><div class="font-bold text-gray-700 text-xs">오프라인 사용</div>
-          <div>${progress ? progress : (all ? '모든 문항·이미지가 저장되어 인터넷 없이 쓸 수 있습니다.' : `저장됨 ${done}/${need.length} · 문항 목록과 본 이미지는 자동 저장되고, 아래 버튼으로 전체를 미리 받을 수 있습니다.`)}</div></div>
-          ${all || progress ? '' : '<button type="button" data-offline-save="1" class="shrink-0 px-3 py-1.5 rounded-lg bg-brand-600 text-white text-xs font-bold">전체 저장</button>'}
-        </div>`;
-      } catch (_) { el.innerHTML = ''; }
+        const list = offBooks();
+        if (!list.length) { show(''); return; }
+        const have = await offlineHave();
+        const rows = await Promise.all(list.map(async (b) => {
+          try {
+            const n = await offlineUrls(b);
+            const done = n.files.filter(u => have.has(offAbs(u))).length;
+            return { b, done, total: n.files.length, all: done === n.files.length && have.has(offAbs(n.list)) };
+          } catch (_) { return { b, err: true }; }
+        }));
+        const btn = (attr, id, label, cls) => `<button type="button" ${attr}="${escapeHtml(id)}" class="shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${cls}">${label}</button>`;
+        const BLUE = 'bg-brand-600 text-white', GRAY = 'bg-white text-gray-600 border border-gray-200';
+        show(`<div class="font-bold text-gray-700 text-xs">오프라인 저장</div>
+          <div>저장한 교재는 인터넷 없이 볼 수 있습니다. 필요한 교재만 골라 저장하세요.</div>
+          ${rows.map(({ b, done, total, all, err }) => {
+            const busy = offJob && offJob.bookId === b.id;
+            const text = busy ? offJobText() : err ? '문항 목록을 불러오지 못했습니다.' : all ? '저장됨' : done ? `일부만 저장됨 ${done}/${total}` : '저장 안 됨';
+            const btns = busy ? btn('data-offline-stop', b.id, '중지', GRAY)
+              : (offJob || err) ? ''
+              : (all ? '' : btn('data-offline-save', b.id, done ? '이어받기' : '저장', BLUE)) + (done ? btn('data-offline-del', b.id, '삭제', GRAY) : '');
+            return `<div class="flex items-center justify-between gap-2 pt-2" data-offline-row="${escapeHtml(b.id)}">
+              <div class="min-w-0"><div class="font-bold text-gray-700 text-xs truncate">${escapeHtml(b.title)}</div><div ${busy ? 'id="offline-progress"' : ''}>${text}</div></div>
+              <div class="flex gap-1.5 shrink-0">${btns}</div>
+            </div>`;
+          }).join('')}`);
+      } catch (_) { show(''); }
     }
-    async function fetchRetry(u) {
+    async function fetchRetry(u, job) {
       // 응답이 멈춘 요청이 몇 분씩 붙잡고 있지 않도록 제한 시간을 두고, 실패하면 자동으로 다시 시도합니다.
       const base = window.OFFLINE_TIMEOUT_MS || 45000;
-      for (let a = 0; a < 4; a++) {
+      const cache = await caches.open(OFF_CACHE);
+      for (let a = 0; a < 4 && !job.stop; a++) {
         const ac = new AbortController();
         const t = setTimeout(() => ac.abort(), base * (a + 1));
         try {
           const r = await fetch(u, { signal: ac.signal });
-          if (r.status === 401 || r.status === 403) { clearTimeout(t); return { ok: false, auth: true }; }
-          if (r.ok) { await r.arrayBuffer(); clearTimeout(t); return { ok: true }; }
-        } catch (_) {}
-        clearTimeout(t);
+          if (r.status === 401 || r.status === 403) return { ok: false, auth: true };
+          if (r.ok) {
+            const keep = r.clone();
+            await r.arrayBuffer();
+            // 서비스워커의 저장이 끝났는지는 알 수 없으므로 여기서 직접 저장합니다. 해설을 다시 올려 주소(?v=)가 바뀐 예전 파일은 지웁니다.
+            await cache.delete(offAbs(u), { ignoreSearch: true });
+            await cache.put(offAbs(u), keep);
+            return { ok: true };
+          }
+        } catch (e) { if (e && e.name === 'QuotaExceededError') return { ok: false, full: true }; }
+        finally { clearTimeout(t); }
         await new Promise(res => setTimeout(res, 800 * (a + 1)));
       }
       return { ok: false };
     }
-    let offlineBusy = false;
-    async function offlineSaveAll() {
-      if (offlineBusy) return;
-      offlineBusy = true;
+    async function offlineSaveBook(bookId) {
+      const b = offBooks().find(x => x.id === bookId);
+      if (offJob || !b) return;
+      if (!navigator.onLine) return showToast('인터넷에 연결한 뒤 저장해 주세요.', true);
+      const job = offJob = { bookId, done: 0, total: 0, stop: false };
+      let fail = 0, why = '', msg = '', bad = true;
       try {
-        const all = await offlineNeeded();
         try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (_) {}
+        const n = await offlineUrls(b), all = [n.list, ...n.files];
         // 이미 저장된 것은 건너뛰어, 중간에 멈춰도 다시 누르면 이어서 받습니다.
-        let have = new Set();
-        try { have = new Set((await (await caches.open('pinset-data-v1')).keys()).map(r => new URL(r.url).pathname)); } catch (_) {}
-        const need = all.filter(u => !have.has(new URL(u, location.origin + '/').pathname));
-        const total = all.length, base0 = total - need.length;
-        let n = 0, fail = 0, next = 0, authFail = false;
-        updateOfflineStatus(`저장 중 ${base0}/${total}… 화면을 닫지 마세요.`);
+        const have = await offlineHave();
+        const need = all.filter(u => !have.has(offAbs(u)));
+        job.total = all.length; job.done = all.length - need.length;
+        await updateOfflineStatus();
+        let next = 0;
         const worker = async () => {
-          while (next < need.length && !authFail) {
-            const u = need[next++];
-            const r = await fetchRetry(u);
-            if (r.auth) authFail = true; else if (!r.ok) fail++;
-            n++;
-            updateOfflineStatus(`저장 중 ${base0 + n}/${total}… 화면을 닫지 마세요.`);
+          while (next < need.length && !job.stop) {
+            const r = await fetchRetry(need[next++], job);
+            if (r.auth || r.full) { why = r.auth ? 'auth' : 'full'; job.stop = true; }
+            else if (r.ok) job.done++; else if (!job.stop) fail++;
+            const p = document.getElementById('offline-progress');
+            if (p) p.textContent = offJobText();
           }
         };
         await Promise.all(Array.from({ length: 6 }, () => worker()));
-        await updateOfflineStatus();
-        if (authFail) showToast('로그인이 만료되었습니다. 다시 로그인한 뒤 눌러 주세요.', true);
-        else showToast(fail ? `일부(${fail}개)를 저장하지 못했습니다. 다시 누르면 남은 것만 이어서 받습니다.` : '오프라인 저장을 마쳤습니다.', !!fail);
-      } finally { offlineBusy = false; }
+        if (why === 'auth') msg = '로그인이 만료되었습니다. 다시 로그인한 뒤 눌러 주세요.';
+        else if (why === 'full') msg = '기기 저장 공간이 부족합니다. 쓰지 않는 교재를 삭제한 뒤 이어받기를 눌러 주세요.';
+        else if (fail) msg = `일부(${fail}개)를 저장하지 못했습니다. 이어받기를 누르면 남은 것만 받습니다.`;
+        else { bad = false; msg = job.done < job.total ? '저장을 중지했습니다. 이어받기를 누르면 남은 것만 받습니다.' : `${b.title} 저장을 마쳤습니다.`; }
+      } catch (_) { msg = '오프라인 저장을 하지 못했습니다. 잠시 뒤 다시 시도해 주세요.'; }
+      finally { offJob = null; }
+      await updateOfflineStatus();
+      showToast(msg, bad);
+    }
+    async function offlineDeleteBook(bookId) {
+      const b = offBooks().find(x => x.id === bookId);
+      if (offJob || !b) return;
+      const ok = await showConfirmModal({ title: '저장한 교재 삭제', message: `${b.title}\n이 기기에 저장한 문제·해설 파일만 지웁니다. 형광펜·오답노트·메모는 그대로이고, 언제든 다시 저장할 수 있습니다.`, confirmText: '삭제', danger: true });
+      if (!ok || offJob) return;
+      try {
+        const cache = await caches.open(OFF_CACHE);
+        const paths = new Set((await offlineUrls(b)).files.map(u => new URL(offAbs(u)).pathname));
+        for (const r of await cache.keys()) if (paths.has(new URL(r.url).pathname)) await cache.delete(r);
+        showToast('이 기기에 저장한 파일을 삭제했습니다.');
+      } catch (_) { showToast('삭제하지 못했습니다. 잠시 뒤 다시 시도해 주세요.', true); }
+      await updateOfflineStatus();
     }
 
     function bindHome() {
@@ -4465,7 +4511,9 @@
     document.addEventListener('click', async (e) => {
       const t = e.target;
       if (!t || !t.closest) return;
-      if (t.closest('[data-offline-save]')) { offlineSaveAll(); return; }
+      const os = t.closest('[data-offline-save]'); if (os) { offlineSaveBook(os.dataset.offlineSave); return; }
+      const od = t.closest('[data-offline-del]'); if (od) { offlineDeleteBook(od.dataset.offlineDel); return; }
+      if (t.closest('[data-offline-stop]')) { if (offJob) offJob.stop = true; return; }
       if (t.closest('#retry-boot')) { await bootCloud(); render(); return; }
       if (t.closest('[data-logout]')) {
         const ok = await showConfirmModal({ title: '로그아웃', message: '로그아웃 하시겠습니까?', confirmText: '로그아웃' });
