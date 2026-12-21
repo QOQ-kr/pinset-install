@@ -1,0 +1,498 @@
+// 핀셋질문 API (Cloudflare Pages Functions + D1)
+const enc = new TextEncoder();
+const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+const unhex = (h) => Uint8Array.from(h.match(/../g).map(x => parseInt(x, 16)));
+const J = (o, status = 200, headers = {}) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers } });
+const ERR = (status, msg) => J({ error: msg }, status);
+
+// 저장 형식: "반복횟수$해시". 반복 횟수는 환경변수 PBKDF2_ITER(기본 25000)로 정하고, 이미 만든 계정은 저장된 값을 그대로 씁니다.
+async function derive(password, saltHex, iter) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unhex(saltHex), iterations: iter }, key, 256);
+  return hex(bits);
+}
+const iterOf = (env) => Math.min(100000, Math.max(1000, Number(env.PBKDF2_ITER) || 25000));
+async function hashPw(env, password, saltHex) { const it = iterOf(env); return it + '$' + await derive(password, saltHex, it); }
+async function checkPw(password, u) {
+  const m = String(u.hash).match(/^(\d+)\$(.+)$/);
+  const it = m ? Number(m[1]) : 100000;
+  return eq(await derive(password, u.salt, it), m ? m[2] : u.hash);
+}
+async function sha256hex(s) { return hex(await crypto.subtle.digest('SHA-256', enc.encode(s))); }
+function eq(a, b) { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
+function cookie(request, name) {
+  const m = (request.headers.get('cookie') || '').match(new RegExp('(?:^|; )' + name + '=([^;]+)'));
+  return m ? m[1] : '';
+}
+async function authUser(request, env) {
+  const tok = cookie(request, 'pk_session');
+  if (!tok) return null;
+  const th = await sha256hex(tok);
+  return await env.DB.prepare('SELECT u.id, u.username, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ? AND u.active = 1').bind(th, Date.now()).first();
+}
+function newSalt() { return hex(crypto.getRandomValues(new Uint8Array(16))); }
+const clip = (s, n) => String(s == null ? '' : s).slice(0, n);
+async function body(request) { try { return await request.json(); } catch (_) { return {}; } }
+const okId = (s) => typeof s === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(s);
+const okItem = (s) => typeof s === 'string' && s.length > 0 && s.length <= 80 && !/[\/\\]/.test(s);
+
+// 질문 첨부(풀이 사진·필기 스냅샷)와 공유 링크용 표. 기존 설치본에도 자동으로 만들어지도록 처음 쓸 때 한 번 만듭니다.
+const Q_FILE_KINDS = ['photo', 'board', 'overlay'];
+const Q_FILE_MAX_BYTES = 700000;      // 파일 1개 (브라우저에서 이미 100~300KB로 줄여 보냄)
+const Q_FILE_MAX_PER_Q = 5;           // 질문 1개당 첨부 수
+const Q_FILE_MAX_PER_USER = 80;       // 학생 1명이 서버에 동시에 둘 수 있는 첨부 수
+const Q_FILE_KEEP_DAYS = 30;          // 답변 완료 후 첨부를 보관하는 기간
+const SHARE_DAYS = 30;                // 공유 링크 유효 기간
+const SHARE_MAX_BYTES = 1500000;
+const IMG_TYPES = ['image/webp', 'image/jpeg', 'image/png'];
+let _tablesReady = false;
+async function ensureTables(db) {
+  if (_tablesReady) return;
+  await db.batch([
+    db.prepare('CREATE TABLE IF NOT EXISTS q_files (id INTEGER PRIMARY KEY AUTOINCREMENT, question_id INTEGER NOT NULL, user_id INTEGER NOT NULL, kind TEXT NOT NULL, type TEXT NOT NULL, bytes INTEGER NOT NULL, data BLOB NOT NULL, created INTEGER NOT NULL)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS q_files_q ON q_files (question_id)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS shares (token TEXT PRIMARY KEY, question_id INTEGER NOT NULL, title TEXT NOT NULL, type TEXT NOT NULL, bytes INTEGER NOT NULL, data BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS shares_q ON shares (question_id)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS grades (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, book_id TEXT NOT NULL, title TEXT NOT NULL, total INTEGER NOT NULL, graded INTEGER NOT NULL, correct INTEGER NOT NULL, pending INTEGER NOT NULL, taken INTEGER NOT NULL, data TEXT NOT NULL)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS grades_u ON grades (user_id, taken)'),
+  ]);
+  _tablesReady = true;
+}
+const toBytes = (d) => (d instanceof ArrayBuffer ? new Uint8Array(d) : Uint8Array.from(d));
+const imgType = (request) => { const t = (request.headers.get('content-type') || '').split(';')[0].trim(); return IMG_TYPES.includes(t) ? t : ''; };
+const qIdsWhere = (where) => `SELECT id FROM questions WHERE ${where}`;
+
+export async function onRequest({ request, env }) {
+  const url = new URL(request.url);
+  const p = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+  const m = request.method;
+  const db = env.DB;
+  if (!db) return ERR(500, 'DB 바인딩이 없습니다.');
+  try { await ensureTables(db); } catch (e) { return ERR(500, '데이터베이스 표를 준비하지 못했습니다.'); }
+
+  // ---- login (no auth)
+  if (p[0] === 'login' && m === 'POST') {
+    const b = await body(request);
+    const username = clip(b.username, 60).trim().toLowerCase();
+    const password = String(b.password || '');
+    if (!username || !password) return ERR(400, '아이디와 비밀번호를 입력하세요.');
+    const ip = request.headers.get('cf-connecting-ip') || '';
+    const key = username + '|' + ip;
+    const now = Date.now();
+    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
+    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    const u = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
+    let ok = false;
+    if (u && u.active) ok = await checkPw(password, u);
+    else await derive(password, newSalt(), iterOf(env));
+    if (!ok) {
+      const n = at && at.reset > now ? at.n + 1 : 1;
+      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
+      return ERR(401, '아이디 또는 비밀번호가 틀립니다.');
+    }
+    await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
+    const tok = hex(crypto.getRandomValues(new Uint8Array(32)));
+    const exp = now + 30 * 86400000;
+    await db.batch([
+      db.prepare('INSERT INTO sessions (token_hash, user_id, expires) VALUES (?, ?, ?)').bind(await sha256hex(tok), u.id, exp),
+      db.prepare('UPDATE users SET last_login = ? WHERE id = ?').bind(now, u.id),
+      db.prepare('DELETE FROM sessions WHERE expires < ?').bind(now),
+    ]);
+    return J({ user: { id: u.id, username: u.username, name: u.name, role: u.role } }, 200, { 'set-cookie': `pk_session=${tok}; Path=/; Max-Age=${30 * 86400}; HttpOnly; Secure; SameSite=Lax` });
+  }
+
+  const me = await authUser(request, env);
+  if (p[0] === 'logout' && m === 'POST') {
+    const tok = cookie(request, 'pk_session');
+    if (tok) await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(await sha256hex(tok)).run();
+    return J({ ok: true }, 200, { 'set-cookie': 'pk_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' });
+  }
+  if (!me) return ERR(401, '로그인이 필요합니다.');
+  const isAdmin = me.role === 'admin';
+
+  // ---- me
+  if (p[0] === 'me' && !p[1] && m === 'GET') return J({ user: me });
+  if (p[0] === 'me' && p[1] === 'password' && m === 'POST') {
+    const b = await body(request);
+    const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(me.id).first();
+    if (!(await checkPw(String(b.old || ''), u))) return ERR(403, '현재 비밀번호가 틀립니다.');
+    const np = String(b.new || '');
+    if (np.length < 4) return ERR(400, '새 비밀번호는 4자 이상이어야 합니다.');
+    const salt = newSalt();
+    await db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, await hashPw(env, np, salt), me.id).run();
+    return J({ ok: true });
+  }
+
+  // 학생 본인 아이디 바꾸기 (현재 비밀번호 확인). 관리자 계정은 설치 도구가 아이디로 찾으므로 바꿀 수 없습니다.
+  if (p[0] === 'me' && p[1] === 'username' && m === 'POST') {
+    if (isAdmin) return ERR(403, '관리자 아이디는 바꿀 수 없습니다.');
+    const b = await body(request);
+    const nu = clip(b.username, 40).trim().toLowerCase();
+    if (!/^[a-z0-9_.-]{2,40}$/.test(nu)) return ERR(400, '아이디는 영문 소문자·숫자·._- 2~40자만 쓸 수 있습니다.');
+    if (nu === 'admin') return ERR(400, '사용할 수 없는 아이디입니다.');
+    const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(me.id).first();
+    if (nu === u.username) return ERR(400, '지금 쓰는 아이디와 같습니다.');
+    const key = 'un|' + me.id, now = Date.now();
+    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
+    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    if (!(await checkPw(String(b.password || ''), u))) {
+      const n = at && at.reset > now ? at.n + 1 : 1;
+      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
+      return ERR(403, '현재 비밀번호가 틀립니다.');
+    }
+    const dup = await db.prepare('SELECT id FROM users WHERE username = ?').bind(nu).first();
+    if (dup) return ERR(409, '이미 사용 중인 아이디입니다.');
+    try { await db.prepare('UPDATE users SET username = ? WHERE id = ?').bind(nu, me.id).run(); }
+    catch (_) { return ERR(409, '이미 사용 중인 아이디입니다.'); }
+    await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
+    return J({ ok: true, user: { id: me.id, username: nu, name: me.name, role: me.role } });
+  }
+
+  // ---- books
+  if (p[0] === 'books' && !p[1] && m === 'GET') {
+    const r = await db.prepare('SELECT id, title, scheme, units, cnt, created FROM books ORDER BY created').all();
+    const hs = await db.prepare("SELECT v FROM settings WHERE k = 'hidden'").first();
+    const rs = await db.prepare("SELECT v FROM settings WHERE k = 'removed'").first();
+    return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [], removed: rs ? JSON.parse(rs.v) : [] });
+  }
+  if (p[0] === 'books' && p[2] === 'items' && m === 'GET') {
+    const r = await db.prepare('SELECT data FROM book_items WHERE book_id = ? ORDER BY ord').bind(p[1]).all();
+    return new Response('[' + r.results.map(x => x.data).join(',') + ']', { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' } });
+  }
+  if (p[0] === 'img' && p.length === 4 && m === 'GET') {
+    const r = await db.prepare('SELECT type, data FROM images WHERE book_id = ? AND kind = ? AND item_id = ?').bind(p[1], p[2], p[3]).first();
+    if (!r) return new Response('not found', { status: 404 });
+    const bytes = r.data instanceof ArrayBuffer ? new Uint8Array(r.data) : Uint8Array.from(r.data);
+    return new Response(bytes, { headers: { 'content-type': r.type, 'cache-control': 'private, max-age=86400' } });
+  }
+
+  // ---- state (own)
+  if (p[0] === 'state' && m === 'GET') {
+    const r = await db.prepare('SELECT book_id, item_id, data FROM states WHERE user_id = ?').bind(me.id).all();
+    return J({ states: r.results.map(x => ({ book_id: x.book_id, item_id: x.item_id, data: JSON.parse(x.data) })) });
+  }
+  if (p[0] === 'state' && m === 'PUT') {
+    const b = await body(request);
+    if (!okId(b.book_id) || !okItem(b.item_id) || typeof b.data !== 'object' || !b.data) return ERR(400, '잘못된 요청입니다.');
+    const s = JSON.stringify(b.data);
+    if (s.length > 200000) return ERR(413, '데이터가 너무 큽니다.');
+    await db.prepare('INSERT INTO states (user_id, book_id, item_id, data, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id, item_id) DO UPDATE SET data = excluded.data, updated = excluded.updated').bind(me.id, b.book_id, b.item_id, s, Date.now()).run();
+    return J({ ok: true });
+  }
+
+  // ---- 채점 기록 (own)
+  if (p[0] === 'grades' && !p[1] && m === 'GET') {
+    const r = await db.prepare('SELECT id, book_id, title, total, graded, correct, pending, taken FROM grades WHERE user_id = ? ORDER BY taken DESC LIMIT 200').bind(me.id).all();
+    return J({ grades: r.results });
+  }
+  if (p[0] === 'grades' && !p[1] && m === 'POST') {
+    const b = await body(request);
+    if (!okId(b.book_id) || !Array.isArray(b.items) || !b.items.length || b.items.length > 300) return ERR(400, '잘못된 요청입니다.');
+    const items = [];
+    for (const x of b.items) {
+      if (!x || !okItem(String(x.id || '')) || !['o', 'x', 'p', 'n'].includes(x.r) || !['mc', 'num', 'self'].includes(x.m)) return ERR(400, '잘못된 요청입니다.');
+      items.push({ id: String(x.id), m: x.m, r: x.r, a: x.a ? 1 : 0, my: String(x.my == null ? '' : x.my).slice(0, 40), key: String(x.key == null ? '' : x.key).slice(0, 40) });
+    }
+    const graded = items.filter(x => x.r === 'o' || x.r === 'x').length;
+    const correct = items.filter(x => x.r === 'o').length;
+    const pending = items.filter(x => x.r === 'p').length;
+    const title = String(b.title || '').slice(0, 120);
+    const rr = await db.prepare('INSERT INTO grades (user_id, book_id, title, total, graded, correct, pending, taken, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(me.id, b.book_id, title, items.length, graded, correct, pending, (Number.isFinite(Number(b.taken)) && Number(b.taken) > Date.now() - 90 * 864e5 && Number(b.taken) <= Date.now() + 36e5) ? Math.round(Number(b.taken)) : Date.now(), JSON.stringify({ items, range: String(b.range || '').slice(0, 120) })).run();
+    return J({ ok: true, id: rr.meta && rr.meta.last_row_id, graded, correct, pending });
+  }
+  if (p[0] === 'grades' && p[1] && !p[2] && m === 'GET') {
+    const g = await db.prepare('SELECT id, book_id, title, total, graded, correct, pending, taken, data FROM grades WHERE id = ? AND user_id = ?').bind(Number(p[1]), me.id).first();
+    if (!g) return ERR(404, '기록을 찾을 수 없습니다.');
+    return J({ grade: { ...g, data: JSON.parse(g.data) } });
+  }
+  if (p[0] === 'grades' && p[1] && !p[2] && m === 'PUT') {   // 직접 채점 결과 반영
+    const b = await body(request);
+    const g = await db.prepare('SELECT data FROM grades WHERE id = ? AND user_id = ?').bind(Number(p[1]), me.id).first();
+    if (!g) return ERR(404, '기록을 찾을 수 없습니다.');
+    if (!Array.isArray(b.items) || !b.items.length || b.items.length > 300) return ERR(400, '잘못된 요청입니다.');
+    const old = JSON.parse(g.data), items = [];
+    for (const x of b.items) {
+      if (!x || !okItem(String(x.id || '')) || !['o', 'x', 'p', 'n'].includes(x.r) || !['mc', 'num', 'self'].includes(x.m)) return ERR(400, '잘못된 요청입니다.');
+      items.push({ id: String(x.id), m: x.m, r: x.r, a: x.a ? 1 : 0, my: String(x.my == null ? '' : x.my).slice(0, 40), key: String(x.key == null ? '' : x.key).slice(0, 40) });
+    }
+    const graded = items.filter(x => x.r === 'o' || x.r === 'x').length, correct = items.filter(x => x.r === 'o').length, pending = items.filter(x => x.r === 'p').length;
+    await db.prepare('UPDATE grades SET total = ?, graded = ?, correct = ?, pending = ?, data = ? WHERE id = ? AND user_id = ?').bind(items.length, graded, correct, pending, JSON.stringify({ items, range: old.range || '' }), Number(p[1]), me.id).run();
+    return J({ ok: true, graded, correct, pending });
+  }
+  if (p[0] === 'grades' && p[1] && !p[2] && m === 'DELETE') {
+    await db.prepare('DELETE FROM grades WHERE id = ? AND user_id = ?').bind(Number(p[1]), me.id).run();
+    return J({ ok: true });
+  }
+
+  // ---- questions (student)
+  if (p[0] === 'questions' && !p[1] && m === 'GET') {
+    const r = await db.prepare('SELECT id, book_id, item_id, memo, created, updated, status, reply, replied, (SELECT COUNT(*) FROM q_files f WHERE f.question_id = questions.id) AS nfiles FROM questions WHERE user_id = ? ORDER BY updated DESC').bind(me.id).all();
+    return J({ questions: r.results });
+  }
+  if (p[0] === 'questions' && !p[1] && m === 'POST') {
+    const b = await body(request);
+    if (!okId(b.book_id) || !okItem(b.item_id)) return ERR(400, '잘못된 요청입니다.');
+    const hl = JSON.stringify(b.hl || {});
+    if (hl.length > 100000) return ERR(413, '형광펜 데이터가 너무 큽니다.');
+    const now = Date.now();
+    await db.prepare("INSERT INTO questions (user_id, book_id, item_id, memo, hl, created, updated, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'open') ON CONFLICT(user_id, book_id, item_id) DO UPDATE SET memo = excluded.memo, hl = excluded.hl, updated = excluded.updated, status = 'open'").bind(me.id, b.book_id, b.item_id, clip(b.memo, 3000), hl, now, now).run();
+    const q = await db.prepare('SELECT id, created, updated, status, reply, replied FROM questions WHERE user_id = ? AND book_id = ? AND item_id = ?').bind(me.id, b.book_id, b.item_id).first();
+    if (b.replace_files) await db.prepare('DELETE FROM q_files WHERE question_id = ?').bind(q.id).run();
+    const nf = await db.prepare('SELECT COUNT(*) AS n FROM q_files WHERE question_id = ?').bind(q.id).first();
+    return J({ question: { ...q, nfiles: nf ? nf.n : 0 } });
+  }
+  // 학생: 질문에 풀이 사진·필기 스냅샷 첨부 (질문을 보내는 순간에만 올라옵니다)
+  if (p[0] === 'qfile' && p[1] && !p[2] && m === 'PUT') {
+    const qid = Number(p[1]);
+    const q = await db.prepare('SELECT id FROM questions WHERE id = ? AND user_id = ?').bind(qid, me.id).first();
+    if (!q) return ERR(404, '질문을 찾을 수 없습니다.');
+    const kind = url.searchParams.get('kind') || 'photo';
+    const type = imgType(request);
+    if (!Q_FILE_KINDS.includes(kind) || !type) return ERR(400, '이미지 형식이 올바르지 않습니다.');
+    const buf = await request.arrayBuffer();
+    if (!buf.byteLength || buf.byteLength > Q_FILE_MAX_BYTES) return ERR(413, '이미지가 비었거나 너무 큽니다. (한 장 700KB 이하)');
+    const c1 = await db.prepare('SELECT COUNT(*) AS n FROM q_files WHERE question_id = ?').bind(qid).first();
+    if (c1.n >= Q_FILE_MAX_PER_Q) return ERR(409, '첨부는 질문 하나에 최대 ' + Q_FILE_MAX_PER_Q + '개입니다.');
+    const c2 = await db.prepare('SELECT COUNT(*) AS n FROM q_files WHERE user_id = ?').bind(me.id).first();
+    if (c2.n >= Q_FILE_MAX_PER_USER) return ERR(429, '보관 중인 첨부가 너무 많습니다. 선생님이 답변한 뒤 일정 기간이 지나면 자동으로 정리됩니다.');
+    const r = await db.prepare('INSERT INTO q_files (question_id, user_id, kind, type, bytes, data, created) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(qid, me.id, kind, type, buf.byteLength, buf, Date.now()).run();
+    return J({ ok: true, id: r.meta && r.meta.last_row_id });
+  }
+  // 첨부 이미지 보기: 올린 학생 본인 또는 관리자만
+  if (p[0] === 'qfile' && p[1] && !p[2] && m === 'GET') {
+    const f = await db.prepare('SELECT user_id, type, data FROM q_files WHERE id = ?').bind(Number(p[1])).first();
+    if (!f || (f.user_id !== me.id && !isAdmin)) return new Response('not found', { status: 404 });
+    return new Response(toBytes(f.data), { headers: { 'content-type': f.type, 'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff' } });
+  }
+
+  // ---- admin
+  if (p[0] === 'admin') {
+    if (!isAdmin) return ERR(403, '관리자만 사용할 수 있습니다.');
+
+    if (p[1] === 'users' && !p[2] && m === 'GET') {
+      const r = await db.prepare("SELECT id, username, name, role, active, memo, created, last_login FROM users ORDER BY role DESC, name").all();
+      // 별: 해결 완료(오답노트 문항을 맞힌) 문항 수. 오답노트에서 지워도 star 값이 남아 유지됩니다. 최대 300.
+      const sr = await db.prepare("SELECT user_id, COUNT(*) AS n FROM states WHERE json_extract(data, '$.star') IS NOT NULL OR json_extract(data, '$.wrong.solved') = 1 GROUP BY user_id").all();
+      const sm = new Map(sr.results.map(x => [x.user_id, x.n]));
+      // 선생님 화면용 통계: 질문 횟수 / 오답노트 진행 / 교재별 정답률(맞은 문항 ÷ 채점한 문항)
+      const qs = await db.prepare('SELECT user_id, status, COUNT(*) AS n FROM questions GROUP BY user_id, status').all();
+      const qm = new Map();
+      for (const x of qs.results) { const o = qm.get(x.user_id) || { total: 0, open: 0, hold: 0, answered: 0 }; o.total += x.n; if (o[x.status] !== undefined) o[x.status] += x.n; qm.set(x.user_id, o); }
+      const ws = await db.prepare("SELECT user_id, data FROM states WHERE json_extract(data, '$.wrong') IS NOT NULL OR json_extract(data, '$.wrongDel') IS NOT NULL").all();
+      const wm = new Map();
+      for (const x of ws.results) {
+        let d = {}; try { d = JSON.parse(x.data); } catch (_) {}
+        const w = d.wrong;
+        if (!w) { if (d.wrongDel) { const o2 = wm.get(x.user_id) || { total: 0, solved: 0, tries: 0, ok: 0, del: 0 }; o2.del = (o2.del || 0) + 1; wm.set(x.user_id, o2); } continue; }
+        const tries = Array.isArray(w.tries) ? w.tries : [];
+        const o = wm.get(x.user_id) || { total: 0, solved: 0, tries: 0, ok: 0, del: 0 };
+        o.total++; if (w.solved) o.solved++; o.tries += tries.length; o.ok += tries.filter(t => t && t.ok).length; wm.set(x.user_id, o);
+      }
+      const gs = await db.prepare('SELECT user_id, book_id, MAX(title) AS title, COUNT(*) AS sessions, SUM(graded) AS graded, SUM(correct) AS correct, MAX(taken) AS last FROM grades GROUP BY user_id, book_id').all();
+      const gm = new Map();
+      for (const x of gs.results) { const a = gm.get(x.user_id) || []; a.push({ book_id: x.book_id, title: x.title, sessions: x.sessions, graded: x.graded || 0, correct: x.correct || 0, last: x.last }); gm.set(x.user_id, a); }
+      return J({ users: r.results.map(u => ({ ...u, stars: Math.min(300, sm.get(u.id) || 0), qstat: qm.get(u.id) || { total: 0, open: 0, hold: 0, answered: 0 }, wstat: wm.get(u.id) || { total: 0, solved: 0, tries: 0, ok: 0 }, gstat: gm.get(u.id) || [] })) });
+    }
+    // 학생의 채점 기록 (관리자 열람용)
+    if (p[1] === 'users' && p[2] && p[3] === 'grades' && m === 'GET') {
+      const r = await db.prepare('SELECT id, book_id, title, total, graded, correct, pending, taken, data FROM grades WHERE user_id = ? ORDER BY taken DESC LIMIT 100').bind(Number(p[2])).all();
+      return J({ grades: r.results.map(g => ({ ...g, data: JSON.parse(g.data) })) });
+    }
+    // 학생이 오답노트에 담은 문항 목록 (관리자 열람용)
+    if (p[1] === 'users' && p[2] && p[3] === 'wrong' && m === 'GET') {
+      const r = await db.prepare("SELECT book_id, item_id, data, updated FROM states WHERE user_id = ? AND (json_extract(data, '$.wrong') IS NOT NULL OR json_extract(data, '$.wrongDel') IS NOT NULL) ORDER BY updated DESC LIMIT 2000").bind(Number(p[2])).all();
+      const items = [];
+      for (const x of r.results) {
+        let d = {}; try { d = JSON.parse(x.data); } catch (_) {}
+        const w = d.wrong || d.wrongDel; if (!w) continue;
+        const deleted = !d.wrong;
+        const cats = Array.isArray(w.cats) ? w.cats : (w.cat ? [w.cat] : []);
+        const tries = Array.isArray(w.tries) ? w.tries : [];
+        items.push({ book_id: x.book_id, item_id: x.item_id, cats, added: w.added || 0, solved: !!w.solved, deleted, deletedAt: deleted ? (w.deleted || 0) : 0, hl: d.hl && typeof d.hl === 'object' ? { prob: (d.hl.prob || []).slice(0, 60), expl: (d.hl.expl || []).slice(0, 60) } : { prob: [], expl: [] }, tries: tries.length, ok: tries.filter(t => t && t.ok).length, updated: x.updated });
+      }
+      return J({ items });
+    }
+    // 학생들이 공통으로 오답노트에 담은 문항 (학생 수 기준 집계)
+    if (p[1] === 'common-wrong' && m === 'GET') {
+      const us = await db.prepare("SELECT id, name FROM users WHERE role = 'student' ORDER BY name").all();
+      const ok = new Set(us.results.map(u => u.id));
+      const r = await db.prepare("SELECT user_id, book_id, item_id, data FROM states WHERE json_extract(data, '$.wrong') IS NOT NULL OR json_extract(data, '$.wrongDel') IS NOT NULL").all();
+      const mp = new Map();
+      for (const x of r.results) {
+        if (!ok.has(x.user_id)) continue;
+        let d = {}; try { d = JSON.parse(x.data); } catch (_) {}
+        const w = d.wrong || d.wrongDel; if (!w) continue;
+        const k = x.book_id + '\u0001' + x.item_id;
+        const o = mp.get(k) || { book_id: x.book_id, item_id: x.item_id, users: [], solved: [], deleted: [], cats: {} };
+        o.users.push(x.user_id); if (w.solved) o.solved.push(x.user_id); if (!d.wrong) o.deleted.push(x.user_id);
+        for (const c of (Array.isArray(w.cats) ? w.cats : (w.cat ? [w.cat] : []))) o.cats[c] = (o.cats[c] || 0) + 1;
+        mp.set(k, o);
+      }
+      const items = [...mp.values()].sort((a, b) => b.users.length - a.users.length).slice(0, 3000);
+      return J({ students: us.results, items });
+    }
+    if (p[1] === 'users' && !p[2] && m === 'POST') {
+      const b = await body(request);
+      const list = Array.isArray(b.users) ? b.users.slice(0, 200) : [];
+      const made = [], skipped = [];
+      for (const x of list) {
+        const username = clip(x.username, 40).trim().toLowerCase();
+        const name = clip(x.name, 40).trim();
+        const password = String(x.password || '');
+        if (!/^[a-z0-9_.-]{2,40}$/.test(username) || !name || password.length < 4) { skipped.push({ username, reason: '형식 오류' }); continue; }
+        const salt = newSalt();
+        try {
+          await db.prepare("INSERT INTO users (username, name, role, salt, hash, active, memo, created) VALUES (?, ?, 'student', ?, ?, 1, ?, ?)").bind(username, name, salt, await hashPw(env, password, salt), clip(x.memo, 200), Date.now()).run();
+          made.push({ username, name });
+        } catch (_) { skipped.push({ username, reason: '이미 있는 아이디' }); }
+      }
+      return J({ made, skipped });
+    }
+    if (p[1] === 'users' && p[2] && m === 'PATCH') {
+      const id = Number(p[2]);
+      const b = await body(request);
+      const u = await db.prepare('SELECT id, role FROM users WHERE id = ?').bind(id).first();
+      if (!u) return ERR(404, '계정이 없습니다.');
+      if (b.name !== undefined) await db.prepare('UPDATE users SET name = ? WHERE id = ?').bind(clip(b.name, 40).trim() || '학생', id).run();
+      if (b.memo !== undefined) await db.prepare('UPDATE users SET memo = ? WHERE id = ?').bind(clip(b.memo, 200), id).run();
+      if (b.active !== undefined && id !== me.id) {
+        await db.prepare('UPDATE users SET active = ? WHERE id = ?').bind(b.active ? 1 : 0, id).run();
+        if (!b.active) await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id).run();
+      }
+      if (b.password !== undefined) {
+        const pw = String(b.password);
+        if (pw.length < 4) return ERR(400, '비밀번호는 4자 이상이어야 합니다.');
+        const salt = newSalt();
+        await db.batch([db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, await hashPw(env, pw, salt), id), db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id)]);
+      }
+      return J({ ok: true });
+    }
+    if (p[1] === 'users' && p[2] && m === 'DELETE') {
+      const id = Number(p[2]);
+      if (id === me.id) return ERR(400, '본인 계정은 삭제할 수 없습니다.');
+      await db.batch([
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(id), db.prepare('DELETE FROM states WHERE user_id = ?').bind(id), db.prepare('DELETE FROM grades WHERE user_id = ?').bind(id),
+        db.prepare('DELETE FROM shares WHERE question_id IN (SELECT id FROM questions WHERE user_id = ?)').bind(id), db.prepare('DELETE FROM q_files WHERE user_id = ?').bind(id),
+        db.prepare('DELETE FROM questions WHERE user_id = ?').bind(id), db.prepare("DELETE FROM users WHERE id = ? AND role = 'student'").bind(id),
+      ]);
+      return J({ ok: true });
+    }
+
+    if (p[1] === 'books' && !p[2] && m === 'POST') {
+      const b = await body(request);
+      if (!okId(b.id) || !clip(b.title, 100).trim()) return ERR(400, '교재 코드/이름이 올바르지 않습니다.');
+      const exist = await db.prepare('SELECT id FROM books WHERE id = ?').bind(b.id).first();
+      if (exist) return ERR(409, '이미 있는 교재 코드입니다.');
+      await db.prepare('INSERT INTO books (id, title, scheme, units, cnt, created) VALUES (?, ?, ?, ?, 0, ?)').bind(b.id, clip(b.title, 100), clip(b.scheme, 20) || 'kind', JSON.stringify(b.units || []), Date.now()).run();
+      return J({ ok: true });
+    }
+    if (p[1] === 'books' && p[2] && p[3] === 'items' && m === 'POST') {
+      const b = await body(request);
+      const items = Array.isArray(b.items) ? b.items.slice(0, 50) : [];
+      const bk = await db.prepare('SELECT id FROM books WHERE id = ?').bind(p[2]).first();
+      if (!bk) return ERR(404, '교재가 없습니다.');
+      const st = items.map(it => db.prepare('INSERT OR REPLACE INTO book_items (book_id, item_id, ord, data) VALUES (?, ?, ?, ?)').bind(p[2], String(it.id), Number(it.ord) || 0, JSON.stringify(it)));
+      if (st.length) await db.batch(st);
+      await db.prepare('UPDATE books SET cnt = (SELECT COUNT(*) FROM book_items WHERE book_id = ?) WHERE id = ?').bind(p[2], p[2]).run();
+      return J({ ok: true, n: st.length });
+    }
+    if (p[1] === 'img' && p.length === 5 && m === 'PUT') {
+      const [, , bookId, kind, itemId] = p;
+      if (!okId(bookId) || !['prob', 'expl'].includes(kind) || !okItem(itemId)) return ERR(400, '잘못된 요청입니다.');
+      const buf = await request.arrayBuffer();
+      if (!buf.byteLength || buf.byteLength > 1800000) return ERR(413, '이미지가 비었거나 너무 큽니다.');
+      const type = ['image/jpeg', 'image/png', 'image/webp'].includes(request.headers.get('content-type')) ? request.headers.get('content-type') : 'image/jpeg';
+      await db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf).run();
+      return J({ ok: true });
+    }
+    if (p[1] === 'books' && p[2] && !p[3] && m === 'DELETE') {
+      await db.batch([
+        db.prepare('DELETE FROM images WHERE book_id = ?').bind(p[2]), db.prepare('DELETE FROM book_items WHERE book_id = ?').bind(p[2]),
+        db.prepare('DELETE FROM states WHERE book_id = ?').bind(p[2]),
+        db.prepare('DELETE FROM shares WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]), db.prepare('DELETE FROM q_files WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]),
+        db.prepare('DELETE FROM questions WHERE book_id = ?').bind(p[2]),
+        db.prepare('DELETE FROM books WHERE id = ?').bind(p[2]),
+      ]);
+      // 사이트 파일에 들어 있는 "기본 포함" 교재는 파일 자체를 서버에서 지울 수 없으므로, 삭제 목록에 올려 모든 화면에서 치웁니다.
+      if (url.searchParams.get('hosted') === '1' && okId(p[2])) {
+        const rs = await db.prepare("SELECT v FROM settings WHERE k = 'removed'").first();
+        const cur = new Set(rs ? JSON.parse(rs.v) : []); cur.add(p[2]);
+        await db.prepare("INSERT INTO settings (k, v) VALUES ('removed', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(JSON.stringify([...cur].slice(0, 100))).run();
+      }
+      return J({ ok: true });
+    }
+    if (p[1] === 'removed' && m === 'PUT') {
+      const b = await body(request);
+      const h = (Array.isArray(b.removed) ? b.removed : []).filter(okId).slice(0, 100);
+      await db.prepare("INSERT INTO settings (k, v) VALUES ('removed', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(JSON.stringify(h)).run();
+      return J({ ok: true });
+    }
+    if (p[1] === 'hidden' && m === 'PUT') {
+      const b = await body(request);
+      const h = (Array.isArray(b.hidden) ? b.hidden : []).filter(okId).slice(0, 100);
+      await db.prepare("INSERT INTO settings (k, v) VALUES ('hidden', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(JSON.stringify(h)).run();
+      return J({ ok: true });
+    }
+
+    if (p[1] === 'questions' && !p[2] && m === 'GET') {
+      const now = Date.now();
+      // 오래된 첨부·만료된 공유 링크 자동 정리 (저장 공간 절약)
+      await db.batch([
+        db.prepare("DELETE FROM q_files WHERE question_id IN (SELECT id FROM questions WHERE status = 'answered' AND replied > 0 AND replied < ?)").bind(now - Q_FILE_KEEP_DAYS * 86400000),
+        db.prepare('DELETE FROM shares WHERE expires < ?').bind(now),
+      ]);
+      const r = await db.prepare("SELECT q.id, q.user_id, u.name AS user_name, u.username, q.book_id, q.item_id, q.memo, q.hl, q.created, q.updated, q.status, q.reply, q.replied, (SELECT COUNT(*) FROM q_files f WHERE f.question_id = q.id) AS nfiles, (SELECT COUNT(*) FROM shares s WHERE s.question_id = q.id) AS nshare FROM questions q JOIN users u ON u.id = q.user_id ORDER BY (q.status = 'open') DESC, q.updated DESC LIMIT 500").all();
+      const us = await db.prepare('SELECT (SELECT COUNT(*) FROM q_files) AS files, (SELECT COALESCE(SUM(bytes), 0) FROM q_files) AS fbytes, (SELECT COALESCE(SUM(bytes), 0) FROM shares) AS sbytes').first();
+      return J({ questions: r.results.map(x => ({ ...x, hl: JSON.parse(x.hl || '{}') })), usage: { files: us.files, bytes: (us.fbytes || 0) + (us.sbytes || 0), keepDays: Q_FILE_KEEP_DAYS } });
+    }
+    if (p[1] === 'questions' && p[2] && p[3] === 'files' && m === 'GET') {
+      const r = await db.prepare('SELECT id, kind, bytes FROM q_files WHERE question_id = ? ORDER BY id').bind(Number(p[2])).all();
+      return J({ files: r.results });
+    }
+    if (p[1] === 'questions' && p[2] && p[3] === 'files' && m === 'DELETE') {
+      await db.prepare('DELETE FROM q_files WHERE question_id = ?').bind(Number(p[2])).run();
+      return J({ ok: true });
+    }
+    // 현장 설명 필요(보류) 표시 / 해제
+    if (p[1] === 'questions' && p[2] && p[3] === 'hold' && m === 'POST') {
+      const b = await body(request);
+      const q = await db.prepare('SELECT id, status FROM questions WHERE id = ?').bind(Number(p[2])).first();
+      if (!q) return ERR(404, '질문이 없습니다.');
+      const next = b.on ? 'hold' : (q.status === 'hold' ? 'open' : q.status);
+      await db.prepare('UPDATE questions SET status = ? WHERE id = ?').bind(next, q.id).run();
+      return J({ ok: true, status: next });
+    }
+    // 학생 정보가 없는 공유 카드 (브라우저가 만든 이미지 1장) → 추측할 수 없는 주소로 공개
+    if (p[1] === 'questions' && p[2] && p[3] === 'share' && m === 'POST') {
+      const qid = Number(p[2]);
+      const q = await db.prepare('SELECT book_id, item_id FROM questions WHERE id = ?').bind(qid).first();
+      if (!q) return ERR(404, '질문이 없습니다.');
+      const type = imgType(request);
+      const buf = await request.arrayBuffer();
+      if (!type || !buf.byteLength || buf.byteLength > SHARE_MAX_BYTES) return ERR(413, '공유 이미지가 비었거나 너무 큽니다.');
+      const title = clip(url.searchParams.get('title') || (q.book_id + ' ' + q.item_id), 80);
+      const nsh = await db.prepare('SELECT COUNT(*) AS n FROM shares WHERE question_id = ?').bind(qid).first();
+      if (nsh.n >= 10) return ERR(409, '이 질문의 공유 링크가 너무 많습니다. 기존 링크를 폐기한 뒤 다시 만드세요.');
+      const token = hex(crypto.getRandomValues(new Uint8Array(24)));
+      const now = Date.now();
+      await db.prepare('INSERT INTO shares (token, question_id, title, type, bytes, data, created, expires) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(token, qid, title, type, buf.byteLength, buf, now, now + SHARE_DAYS * 86400000).run();
+      return J({ ok: true, token, path: '/s/' + token, expires: now + SHARE_DAYS * 86400000 });
+    }
+    if (p[1] === 'questions' && p[2] && p[3] === 'share' && m === 'DELETE') {
+      await db.prepare('DELETE FROM shares WHERE question_id = ?').bind(Number(p[2])).run();
+      return J({ ok: true });
+    }
+    if (p[1] === 'questions' && p[2] && p[3] === 'reply' && m === 'POST') {
+      const b = await body(request);
+      const text = clip(b.text, 3000).trim();
+      if (!text) return ERR(400, '답변 내용을 입력하세요.');
+      await db.prepare("UPDATE questions SET reply = ?, replied = ?, status = 'answered' WHERE id = ?").bind(text, Date.now(), Number(p[2])).run();
+      return J({ ok: true });
+    }
+    if (p[1] === 'questions' && p[2] && !p[3] && m === 'DELETE') {
+      await db.batch([db.prepare('DELETE FROM shares WHERE question_id = ?').bind(Number(p[2])), db.prepare('DELETE FROM q_files WHERE question_id = ?').bind(Number(p[2])), db.prepare('DELETE FROM questions WHERE id = ?').bind(Number(p[2]))]);
+      return J({ ok: true });
+    }
+  }
+  return ERR(404, '없는 요청입니다.');
+}
