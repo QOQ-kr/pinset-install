@@ -45,12 +45,15 @@ const Q_FILE_KEEP_DAYS = 30;          // 답변 완료 후 첨부를 보관하�
 const SHARE_DAYS = 30;                // 공유 링크 유효 기간
 const SHARE_MAX_BYTES = 1500000;
 const IMG_TYPES = ['image/webp', 'image/jpeg', 'image/png'];
-// 교재 파일(문제 이미지·해설) 저장 위치: R2 바인딩(FILES)이 있으면 새 파일은 R2, 없으면 예전처럼 D1 의 images 표.
+// 교재 파일(문제 이미지·해설) 저장 위치: DB(D1) 전체 크기가 D1_BOOK_MB(기본 300MB)를 넘지 않는 동안은 D1 의 images 표, 그 뒤로는 R2.
+//  - R2 바인딩(FILES)이 없으면 모두 D1 에 넣습니다(300MB 기준 없음, DB 한도 500MB 까지). D1 한 줄에 못 넣는 1.8MB 초과 파일은 공간이 남아도 R2 로 갑니다.
 //  - R2 에 있는 파일은 r2_files 표에 한 줄씩 적고, 이미 D1 에 올린 교재는 그대로 D1 에서 읽습니다.
 //  - 무료 범위(10GB)를 넘어 요금이 나오지 않도록 합계가 R2_LIMIT_MB(기본 9000MB)에 닿으면 업로드를 거부합니다. 합계는 settings 의 r2_bytes 에 둡니다.
 const BOOK_FILE_MAX_BYTES = 1800000;  // D1 에 넣을 때 파일 1개 (한 줄 한도 약 2MB 안쪽)
 const R2_FILE_MAX_BYTES = 5000000;    // R2 에 넣을 때 파일 1개
 const R2_LIMIT_MB = 9000;
+const D1_BOOK_MB = 300;               // R2 를 쓸 때 D1 에 교재 파일을 넣는 기준. 나머지 공간은 학생 기록·문항 목록 몫으로 남깁니다.
+const d1BookLimit = (env) => (Number(env.D1_BOOK_MB) || D1_BOOK_MB) * 1e6;
 const fileMax = (env) => (env.FILES ? R2_FILE_MAX_BYTES : BOOK_FILE_MAX_BYTES);
 const r2Limit = (env) => (Number(env.R2_LIMIT_MB) || R2_LIMIT_MB) * 1e6;
 const r2Key = (book, kind, item) => `${book}/${kind}/${item}`;
@@ -144,11 +147,23 @@ async function handle({ request, env }) {
   if (p[0] === 'me' && p[1] === 'password' && m === 'POST') {
     const b = await body(request);
     const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(me.id).first();
-    if (!(await checkPw(String(b.old || ''), u))) return ERR(403, '현재 비밀번호가 틀립니다.');
+    const key = 'pw|' + me.id, now = Date.now();
+    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
+    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    if (!(await checkPw(String(b.old || ''), u))) {
+      const n = at && at.reset > now ? at.n + 1 : 1;
+      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
+      return ERR(403, '현재 비밀번호가 틀립니다.');
+    }
     const np = String(b.new || '');
     if (np.length < 4) return ERR(400, '새 비밀번호는 4자 이상이어야 합니다.');
     const salt = newSalt();
-    await db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, await hashPw(env, np, salt), me.id).run();
+    // 비밀번호를 바꾸면 지금 이 기기만 남기고 다른 기기의 로그인은 모두 풉니다.
+    await db.batch([
+      db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, await hashPw(env, np, salt), me.id),
+      db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').bind(me.id, await sha256hex(cookie(request, 'pk_session'))),
+      db.prepare('DELETE FROM attempts WHERE k = ?').bind(key),
+    ]);
     return J({ ok: true });
   }
 
@@ -185,7 +200,9 @@ async function handle({ request, env }) {
     const xr = await db.prepare("SELECT k, v FROM settings WHERE k LIKE 'xov:%'").all();
     const xov = {};
     for (const x of xr.results) { try { xov[x.k.slice(4)] = JSON.parse(x.v); } catch (_) {} }
-    return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [], removed: rs ? JSON.parse(rs.v) : [], xov });
+    return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [],
+      // '삭제됨' 표시는 사이트 파일에 든 교재용입니다. 같은 코드로 새로 올린 교재까지 가리지 않게 뺍니다.
+      removed: (rs ? JSON.parse(rs.v) : []).filter(id => !r.results.some(b => b.id === id)), xov });
   }
   if (p[0] === 'books' && p[2] === 'items' && m === 'GET') {
     const r = await db.prepare('SELECT data FROM book_items WHERE book_id = ? ORDER BY ord').bind(p[1]).all();
@@ -426,7 +443,7 @@ async function handle({ request, env }) {
         r2 = { bytes: Number(u && u.v) || 0, limit: r2Limit(env) };
       }
       const r = await db.prepare('SELECT 1').all();
-      return J({ bytes: Number(r.meta && r.meta.size_after) || 0, limit: (Number(env.DB_LIMIT_MB) || DB_LIMIT_MB) * 1e6, r2, fileMax: fileMax(env) });
+      return J({ bytes: Number(r.meta && r.meta.size_after) || 0, limit: (Number(env.DB_LIMIT_MB) || DB_LIMIT_MB) * 1e6, bookLimit: env.FILES ? d1BookLimit(env) : null, r2, fileMax: fileMax(env) });
     }
     if (p[1] === 'books' && !p[2] && m === 'POST') {
       const b = await body(request);
@@ -446,6 +463,18 @@ async function handle({ request, env }) {
       await db.prepare('UPDATE books SET cnt = (SELECT COUNT(*) FROM book_items WHERE book_id = ?) WHERE id = ?').bind(p[2], p[2]).run();
       return J({ ok: true, n: st.length });
     }
+    // 이미 등록된 교재의 정답만 바꿉니다 (이미지·학생 기록은 그대로). 빈 정답은 무시해 기존 정답을 지우지 않습니다.
+    if (p[1] === 'books' && p[2] && p[3] === 'answers' && m === 'POST') {
+      const b = await body(request);
+      const list = (Array.isArray(b.items) ? b.items.slice(0, 50) : []).map(x => ({ id: String((x && x.id) || ''), a: String((x && x.answer) == null ? '' : x.answer).trim(), c: x && x.is_choice })).filter(x => x.id && x.a);
+      if (list.some(x => x.a.length > 500)) return ERR(400, '정답이 너무 깁니다. (500자까지)');
+      if (!(await db.prepare('SELECT id FROM books WHERE id = ?').bind(p[2]).first())) return ERR(404, '교재가 없습니다.');
+      if (!list.length) return J({ ok: true, n: 0 });
+      const rs = await db.batch(list.map(x => typeof x.c === 'boolean'
+        ? db.prepare("UPDATE book_items SET data = json_set(data, '$.answer', ?, '$.is_choice', json(?)) WHERE book_id = ? AND item_id = ?").bind(x.a, x.c ? 'true' : 'false', p[2], x.id)
+        : db.prepare("UPDATE book_items SET data = json_set(data, '$.answer', ?) WHERE book_id = ? AND item_id = ?").bind(x.a, p[2], x.id)));
+      return J({ ok: true, n: rs.reduce((s, r) => s + (Number(r.meta && r.meta.changes) || 0), 0) });
+    }
     if (p[1] === 'img' && p.length === 5 && m === 'PUT') {
       const [, , bookId, kind, itemId] = p;
       if (!okId(bookId) || !['prob', 'expl'].includes(kind) || !okItem(itemId)) return ERR(400, '잘못된 요청입니다.');
@@ -460,11 +489,17 @@ async function handle({ request, env }) {
       const ver = Date.now();   // 같은 문항 해설을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
       const bk = await db.prepare('SELECT id FROM books WHERE id = ?').bind(bookId).first();
       if (!bk && kind === 'expl' && !okJsonKey(itemId)) return ERR(400, '문항 ID에 쓸 수 없는 글자가 있습니다.');
-      const old = await db.prepare("SELECT (SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?) AS bytes, (SELECT v FROM settings WHERE k = 'r2_bytes') AS used").bind(bookId, kind, itemId).first();
+      const oq = await db.prepare("SELECT (SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?) AS bytes, (SELECT v FROM settings WHERE k = 'r2_bytes') AS used").bind(bookId, kind, itemId).all();
+      const old = oq.results[0], dbSize = Number(oq.meta && oq.meta.size_after) || 0;
       const inR2 = !!(old && old.bytes != null), key = r2Key(bookId, kind, itemId);
       if (inR2 && !env.FILES) return R2_OFF();
+      // 저장 위치(?store=): d1 · r2 는 관리자가 고른 곳, 그 밖에는 자동 — 이미 R2 에 있으면 R2 에서 교체, 새 파일은 D1 기준(300MB)을 넘기게 될 때 R2.
+      // d1 을 골라도 한 줄 한도(1.8MB)를 넘는 파일은 R2 로 보냅니다.
+      const store = url.searchParams.get('store');
+      if (store === 'r2' && !env.FILES) return R2_OFF();
+      const toR2 = !!env.FILES && (store === 'r2' || buf.byteLength > BOOK_FILE_MAX_BYTES || (store !== 'd1' && (inR2 || dbSize + buf.byteLength > d1BookLimit(env))));
       let st;
-      if (env.FILES) {
+      if (toR2) {
         if ((Number(old && old.used) || 0) - (inR2 ? old.bytes : 0) + buf.byteLength > r2Limit(env)) return J({ error: `교재 파일 저장 공간이 한도(${r2Limit(env) / 1e9}GB)에 닿았습니다. 요금이 나오지 않도록 업로드를 막았습니다.`, code: 'r2_full' }, 507);
         try { await env.FILES.put(key, buf, { httpMetadata: { contentType: type } }); }
         catch (e) { console.error('R2 put', key, e); return J({ error: '파일 저장소(R2)에 저장하지 못했습니다. 잠시 뒤 다시 시도해 주세요.', code: 'r2' }, 502); }
@@ -474,6 +509,9 @@ async function handle({ request, env }) {
           db.prepare('DELETE FROM images WHERE book_id = ? AND kind = ? AND item_id = ?').bind(bookId, kind, itemId),   // 예전에 D1 에 있던 같은 파일은 비웁니다.
         ];
       } else st = [db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf)];
+      if (inR2 && !toR2) st.push(   // R2 → D1 로 옮김: 목록과 합계에서 빼고, 기록이 끝난 뒤 R2 파일을 지웁니다.
+        db.prepare("UPDATE settings SET v = CAST(CAST(v AS INTEGER) - COALESCE((SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?), 0) AS TEXT) WHERE k = 'r2_bytes'").bind(bookId, kind, itemId),
+        db.prepare('DELETE FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?').bind(bookId, kind, itemId));
       if (bk) {
         // 업로드 교재: 문항 정보에 "해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지 해설과 PDF 해설이 섞여도 됨)
         st.push(kind === 'expl'
@@ -483,8 +521,9 @@ async function handle({ request, env }) {
         st.push(db.prepare("INSERT INTO settings (k, v) VALUES (?, json_object(?, json_object('f', ?, 'v', ?))) ON CONFLICT(k) DO UPDATE SET v = json_set(v, ?, json_object('f', ?, 'v', ?))").bind('xov:' + bookId, itemId, fmt, ver, '$."' + itemId + '"', fmt, ver));
       }
       try { await db.batch(st); }
-      catch (e) { if (env.FILES && !inR2) { try { await env.FILES.delete(key); } catch (_) {} } throw e; }   // 기록하지 못한 파일은 R2 에 남기지 않습니다.
-      return J({ ok: true, fmt });
+      catch (e) { if (toR2 && !inR2) { try { await env.FILES.delete(key); } catch (_) {} } throw e; }   // 기록하지 못한 파일은 R2 에 남기지 않습니다.
+      if (inR2 && !toR2) { try { await env.FILES.delete(key); } catch (e) { console.error('R2 delete', key, e); } }
+      return J({ ok: true, fmt, store: toR2 ? 'r2' : 'd1' });
     }
     if (p[1] === 'books' && p[2] && !p[3] && m === 'DELETE') {
       // R2 파일을 먼저 지웁니다. 중간에 실패해도 목록(r2_files)이 남아 있어 다시 누르면 이어서 지웁니다.

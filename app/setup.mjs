@@ -149,7 +149,7 @@ async function deploy(j, project, knownBranch) {
   if (c.code !== 0 && !knownBranch) {
     // 이미 있는 프로젝트: 정식(production) 배포에 쓰인 브랜치 이름을 찾는다
     const dl = await stepRun(j, '기존 사이트 설정 확인', `${WR} pages deployment list --project-name ${project} --environment production --json`, { allowFail: true, quiet: true });
-    try { const arr = JSON.parse(dl.out.slice(dl.out.indexOf('['))); const b = arr[0] && (arr[0].Branch || arr[0].branch); if (b) branch = b; } catch (_) {}
+    try { const arr = JSON.parse(dl.out.slice(dl.out.indexOf('['))); const b = arr[0] && (arr[0].Branch || arr[0].branch); if (b && /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/.test(b)) branch = b; } catch (_) {}
     log(j, '   기존 사이트를 사용합니다 (브랜치: ' + branch + ')');
   }
   j.branch = branch;
@@ -205,6 +205,7 @@ async function api(path, body) {
     const r2 = (await r2State()).s;
     return { mark, projects, dbExists, r2, defaultProject: (mark && mark.project) || (placeholder(readToml('database_id')) ? (projects[0] || 'question') : readToml('name')) || 'question' };
   }
+  if (path === '/s/r2') return { r2: (await r2State()).s };
   if (path === '/s/job') return { id: job.id, lines: job.lines, done: job.done, ok: job.ok, error: job.error, result: job.result };
   if (path === '/s/install') {
     const { project, adminId, adminName, password } = body;
@@ -274,6 +275,7 @@ label{display:block;font-size:12px;font-weight:700;margin:12px 0 4px;color:#3741
 button{border:0;border-radius:10px;padding:13px 18px;font-size:15px;font-weight:700;cursor:pointer;background:#2563eb;color:#fff;width:100%;margin-top:16px}button.sec{background:#f3f4f6;color:#111}button:disabled{opacity:.5;cursor:default}
 .note{font-size:12px;color:#6b7280;line-height:1.6;margin-top:8px}.warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.6;margin-top:10px}
 .err{color:#b91c1c;font-size:13px;margin-top:10px;min-height:16px;white-space:pre-line}pre{background:#0b1020;color:#cbd5e1;border-radius:10px;padding:12px;font-size:12px;max-height:260px;overflow:auto;white-space:pre-wrap;margin:12px 0 0}
+ol.g{margin:6px 0 6px;padding-left:18px}ol.g li{margin:3px 0}.note a{color:#2563eb;font-weight:700}button.mini{width:auto;margin-top:4px;padding:8px 12px;font-size:12px}
 a.big{display:block;text-align:center;background:#16a34a;color:#fff;border-radius:10px;padding:14px;font-weight:700;text-decoration:none;margin-top:12px;word-break:break-all}.hide{display:none}
 </style></head><body><div class="wrap">
 <h1>📌 핀셋질문 설치</h1><div class="sub">이 창은 내 컴퓨터에서만 열립니다. 설치 중에는 검은 창(터미널)을 닫지 마세요.</div>
@@ -343,11 +345,15 @@ const show=(...ids)=>{['v-boot','v-login','v-acct','v-found','v-fresh','v-inst',
 const mark=(n)=>[1,2,3].forEach(i=>{$('s'+i).className='st '+(i<n?'ok':i==n?'on':'');});
 let INFO=null;
 function r2Boxes(){
-  const H={on:'<div class="note">교재 파일 저장소: <b>R2 사용 중</b>. 새로 올리는 교재 파일은 R2에 저장됩니다.</div>',
-  ready:'<div class="warn"><label style="margin:0;display:flex;gap:8px;align-items:flex-start;font-size:13px"><input type="checkbox" class="r2ck" style="width:auto;margin-top:2px"><span>새로 올리는 교재 파일을 R2에 저장 (무료 10GB)</span></label>이미 올린 교재는 그대로 둡니다. 요금이 나오지 않도록 9GB에서 업로드를 막습니다. 한 번 켜면 다음 업데이트부터는 자동으로 이어집니다.</div>',
-  off:'<div class="note">교재 파일은 데이터베이스(무료 500MB)에 저장됩니다. 더 많이 올리려면 Cloudflare 대시보드 → R2에서 R2를 켠 뒤 이 설치 창을 다시 여세요.</div>',
+  const H={on:'<div class="note">교재 파일 저장소: <b>R2 사용 중</b>. 새 교재 파일은 D1이 300MB가 될 때까지 D1에, 그 뒤에는 R2에 저장됩니다.</div>',
+  ready:'<div class="warn"><label style="margin:0;display:flex;gap:8px;align-items:flex-start;font-size:13px"><input type="checkbox" class="r2ck" style="width:auto;margin-top:2px"><span><b>R2 사용하기</b> (무료 10GB). D1이 300MB를 넘으면 새 교재 파일을 R2에 저장</span></label>지금은 R2가 연결되어 있지 않습니다. <b>체크하지 않으면 D1만 사용합니다.</b> 이미 올린 교재는 그대로 둡니다. 요금이 나오지 않도록 9GB에서 업로드를 막습니다. 한 번 켜면 다음 업데이트부터는 자동으로 이어집니다.</div>',
+  off:'<div class="note"><b>R2 꺼짐</b> · 교재 파일은 데이터베이스(D1, 무료 500MB)에만 저장됩니다. 이대로 진행해도 됩니다.<details style="margin-top:6px"><summary style="cursor:pointer;font-weight:700;color:#2563eb">교재를 더 많이 올리려면: R2 켜는 방법 (무료 10GB)</summary>'
+  +'<ol class="g"><li><a href="https://dash.cloudflare.com/?to=/:account/r2/overview" target="_blank" rel="noopener">Cloudflare R2 화면 열기</a> (여기서 로그인한 계정과 같은 계정으로)</li><li>결제 수단(카드 등)을 입력하고 R2 구독을 마칩니다. 무료 범위 안에서는 요금이 없습니다.</li><li>버킷(저장소)은 만들지 마세요. 설치 프로그램이 만듭니다.</li><li>이 창으로 돌아와 아래 버튼을 누르고, 나타나는 <b>R2 사용하기</b>를 체크합니다.</li></ol>'
+  +'<button type="button" class="sec mini r2re">R2를 켰습니다. 다시 확인</button> <span class="r2msg"></span><br>요금 보호: 이 앱은 9GB에서 업로드를 막습니다. Cloudflare에는 R2 요금을 자동으로 막는 설정이 없으니 <a href="https://dash.cloudflare.com/?to=/:account/billing" target="_blank" rel="noopener">Billing</a> → Billable Usage → Create budget alert에서 알림 메일도 켜 두세요.</details></div>',
   unknown:'<div class="note">R2 상태를 확인하지 못했습니다. 진행하면서 다시 확인합니다.</div>'};
   document.querySelectorAll('.r2box').forEach(e=>{e.innerHTML=H[INFO.r2]||'';});
+  document.querySelectorAll('.r2re').forEach(b=>{b.onclick=async()=>{const m=b.parentElement.querySelector('.r2msg');b.disabled=true;m.textContent='확인하는 중…';let s='unknown';try{s=(await call('/s/r2')).r2;}catch(_){}b.disabled=false;
+    if(s==='ready'||s==='on'){INFO.r2=s;r2Boxes();}else m.textContent=s==='off'?'아직 꺼져 있습니다. 같은 계정인지 확인하고 잠시 뒤 다시 눌러 주세요.':'확인하지 못했습니다. 잠시 뒤 다시 눌러 주세요.';};});
   document.querySelectorAll('.r2ck').forEach(c=>{c.onchange=()=>document.querySelectorAll('.r2ck').forEach(x=>{x.checked=c.checked;});});
 }
 const r2=()=>[...document.querySelectorAll('.r2ck')].some(c=>c.checked);
@@ -356,7 +362,7 @@ async function start(){
   mark(1);show('v-boot');
   const w=await call('/s/whoami');
   if(!w.loggedIn){show('v-login');return;}
-  if(w.accounts.length>1){const s=$('sel-acct');s.innerHTML=w.accounts.map(a=>'<option value="'+a.id+'">'+a.name+'</option>').join('');show('v-acct');return;}
+  if(w.accounts.length>1){const s=$('sel-acct');s.replaceChildren(...w.accounts.map(a=>new Option(a.name,a.id)));show('v-acct');return;}
   if(w.accounts.length===1) await call('/s/account',{id:w.accounts[0].id});
   await afterLogin();
 }

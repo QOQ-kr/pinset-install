@@ -1,6 +1,6 @@
 // 공유 카드 보기 (/s/<토큰>) — 로그인 없이 열리지만, 추측할 수 없는 토큰이 있어야 하고
 // 카드 이미지 한 장(문제·선생님 답변·해설)만 보여 줍니다. 학생 이름·질문·다른 문항은 어디에도 없습니다.
-const NOINDEX = { 'x-robots-tag': 'noindex, nofollow, noarchive', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
+const NOINDEX = { 'x-robots-tag': 'noindex, nofollow, noarchive', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY' };
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (status, title, inner, head = '') => new Response(
   `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>${esc(title)}</title>${head}
