@@ -1,6 +1,7 @@
-const CORE = 'pinset-core-v19';
+const CORE = 'pinset-core-v20';
 const DATA = 'pinset-data-v1'; // 문항 데이터·이미지 묶음 (버전을 올려도 지우지 않음)
-const PRE = ['./', 'index.html', 'books.json', 'tailwind.css', 'fonts.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+// 앱 화면은 './' 하나로만 저장합니다. index.html 은 서버가 './' 로 돌려보내는데, 그렇게 이동된 응답은 브라우저가 화면으로 열어 주지 않습니다.
+const PRE = ['./', 'books.json', 'tailwind.css', 'fonts.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
   'pdfjs/pdf.min.mjs', 'pdfjs/pdf.worker.min.mjs',   // PDF 해설용 (글꼴·문자표 cmaps/standard_fonts 는 처음 쓸 때 저장)
   'fonts/Pretendard-Regular.woff2', 'fonts/Pretendard-Medium.woff2', 'fonts/Pretendard-SemiBold.woff2', 'fonts/Pretendard-Bold.woff2', 'fonts/Pretendard-ExtraBold.woff2'];
 
@@ -32,6 +33,19 @@ async function networkFirst(req, cacheName) {
     throw err;
   }
 }
+// 화면 열기: 온라인이면 서버에서, 끊겼으면 어떤 주소(/index.html 등)로 열어도 저장해 둔 앱 화면을 돌려줍니다.
+async function openPage(req, url) {
+  const cache = await caches.open(CORE);
+  try {
+    const res = await fetch(req);
+    if (res.ok && !res.redirected && url.pathname === new URL('./', self.registration.scope).pathname) cache.put('./', res.clone());
+    return res;
+  } catch (err) {
+    const hit = await cache.match('./');
+    if (hit) return hit;
+    throw err;
+  }
+}
 async function cacheFirst(req, cacheName) {
   const cache = await caches.open(cacheName);
   const hit = await cache.match(req);
@@ -56,7 +70,7 @@ self.addEventListener('fetch', (e) => {
   if (isPack(url)) { e.respondWith(cacheFirst(req, DATA)); return; }
   if (isBookData(url)) { e.respondWith(networkFirst(req, DATA)); return; }
   if (req.mode === 'navigate') {
-    e.respondWith(networkFirst(req, CORE).catch(() => caches.match('index.html')));
+    e.respondWith(openPage(req, url));
     return;
   }
   e.respondWith(networkFirst(req, CORE));
