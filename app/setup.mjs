@@ -25,7 +25,7 @@ function sh(cmd, onLine) {
     if (DRY) {
       const out = dryOut(cmd);
       if (onLine) onLine('$ ' + cmd);
-      return setTimeout(() => resolve({ code: out === null ? 1 : 0, out: out || '' }), 150);
+      return setTimeout(() => resolve(out && out.fail ? { code: 1, out: out.fail } : { code: out === null ? 1 : 0, out: out || '' }), 150);
     }
     const env = { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '' };
     if (accountId) env.CLOUDFLARE_ACCOUNT_ID = accountId;
@@ -43,6 +43,9 @@ function dryOut(cmd) {
   if (/ login/.test(cmd)) { DRY_STATE.loggedIn = true; return 'Successfully logged in'; }
   if (/d1 list/.test(cmd)) return DRY_STATE.db ? '[{"name":"pinset","uuid":"99999999-2222-3333-4444-555555555555"}]' : '[]';
   if (/d1 create/.test(cmd)) { DRY_STATE.db = true; return 'database_id = "11111111-2222-3333-4444-555555555555"'; }
+  if (/r2 bucket list/.test(cmd)) { const s = DRY_STATE.r2 || process.env.SETUP_DRY_R2 || 'off'; return s === 'on' ? 'name:           pinset-books' : s === 'ready' ? 'Listing buckets...' : { fail: 'Please enable R2 through the Cloudflare Dashboard. [code: 10042]' }; }
+  if (/r2 bucket create/.test(cmd)) { DRY_STATE.r2 = 'on'; return 'ok'; }
+  if (/FROM r2_files/.test(cmd)) return '"n": ' + (process.env.SETUP_DRY_R2N || 0);
   if (/deployment list/.test(cmd)) return '[{"Branch":"production"}]';
   if (/project create/.test(cmd)) return process.env.SETUP_DRY_EXISTS === '1' ? null : 'ok';
   if (/project list/.test(cmd)) return '[{"Project Name":"' + (readToml('name') || 'question') + '","Project Domains":"' + (readToml('name') || 'question') + '.pages.dev"}]';
@@ -97,6 +100,38 @@ function setToml(kv) {
   let t = readFileSync(join(HERE, 'wrangler.toml'), 'utf8');
   for (const [k, v] of Object.entries(kv)) t = t.replace(new RegExp('^' + k + '\\s*=.*$', 'm'), `${k} = "${v}"`);
   writeFileSync(join(HERE, 'wrangler.toml'), t);
+}
+/* ---------- R2 (교재 파일 저장소, 선택) ----------
+   버킷이 있으면 자동으로 연결하고, 없으면 사용자가 고른 경우에만 만듭니다. R2 를 켜지 않은 계정은 예전처럼 D1 만 씁니다. */
+const BUCKET = 'pinset-books';
+const R2_BLOCK = /\n*(?:# 교재 파일 저장소[^\n]*\n)?\[\[r2_buckets\]\][^\[]*/g;
+function setR2Toml(on) {
+  const f = join(HERE, 'wrangler.toml');
+  let t = readFileSync(f, 'utf8').replace(/\r\n/g, '\n').replace(R2_BLOCK, '\n').trimEnd() + '\n';
+  if (on) t += '\n# 교재 파일 저장소 (R2). 설치 프로그램이 적습니다.\n[[r2_buckets]]\nbinding = "FILES"\nbucket_name = "' + BUCKET + '"\n';
+  writeFileSync(f, t);
+}
+async function r2State() {
+  const r = await sh(`${WR} r2 bucket list`);
+  if (r.code === 0) return { s: new RegExp('^\\s*name:\\s*' + BUCKET + '\\s*$', 'm').test(r.out) ? 'on' : 'ready', out: r.out };
+  return { s: /10042|enable R2/i.test(r.out) ? 'off' : 'unknown', out: r.out };
+}
+async function ensureR2(j, want) {
+  log(j, '▶ 교재 파일 저장소(R2) 확인');
+  const st = await r2State();
+  if (st.s === 'on') { setR2Toml(true); log(j, '   R2 저장소(' + BUCKET + ')를 사용합니다.'); return true; }
+  if (st.s === 'ready' && want) {
+    await stepRun(j, 'R2 저장소 만들기', `${WR} r2 bucket create ${BUCKET}`, { quiet: true });
+    if (!DRY && (await r2State()).s !== 'on') throw new Error('R2 저장소를 만들었지만 확인하지 못했습니다. 잠시 뒤 다시 시도하세요.');
+    setR2Toml(true); log(j, '   R2 저장소(' + BUCKET + ')를 만들었습니다.'); return true;
+  }
+  if (st.s === 'off' && want) throw new Error('이 Cloudflare 계정에서 R2가 켜져 있지 않습니다. 대시보드 → R2에서 먼저 켜거나, R2 선택을 끄고 다시 진행하세요.');
+  // R2 를 쓰던 사이트인데 저장소를 확인하지 못한 채 올리면 교재 이미지가 열리지 않으므로 멈춥니다.
+  const c = await sh(`${WR} d1 execute pinset --remote --json --command "SELECT COUNT(*) AS n FROM r2_files"`);
+  const used = Number((c.out.match(/"n":\s*(\d+)/) || [])[1]) || 0;
+  if (used || want) throw Object.assign(new Error(used ? '이 사이트는 교재 파일을 R2에 저장하고 있는데 저장소(' + BUCKET + ')를 확인하지 못했습니다. 그대로 올리면 교재가 열리지 않아 중단했습니다.' : 'R2 상태를 확인하지 못했습니다.'), { out: st.out });
+  setR2Toml(false); log(j, '   R2를 쓰지 않습니다. 교재 파일은 데이터베이스(D1)에 저장합니다.');
+  return false;
 }
 async function putAdmin(j, id, name, pw) {
   await stepRun(j, '데이터베이스 표 준비', `${WR} d1 execute pinset --remote --yes --file=schema.sql`, { quiet: true });
@@ -167,7 +202,8 @@ async function api(path, body) {
     const dl = await sh(`${WR} d1 list --json`);
     let dbExists = false;
     try { dbExists = JSON.parse(dl.out.slice(dl.out.indexOf('['))).some((d) => d.name === 'pinset'); } catch (_) {}
-    return { mark, projects, dbExists, defaultProject: (mark && mark.project) || (placeholder(readToml('database_id')) ? (projects[0] || 'question') : readToml('name')) || 'question' };
+    const r2 = (await r2State()).s;
+    return { mark, projects, dbExists, r2, defaultProject: (mark && mark.project) || (placeholder(readToml('database_id')) ? (projects[0] || 'question') : readToml('name')) || 'question' };
   }
   if (path === '/s/job') return { id: job.id, lines: job.lines, done: job.done, ok: job.ok, error: job.error, result: job.result };
   if (path === '/s/install') {
@@ -182,8 +218,9 @@ async function api(path, body) {
       setToml({ name: project });
       await ensureDb(jj);
       await putAdmin(jj, id, name, password);
+      const r2 = await ensureR2(jj, !!body.r2);
       const url = await deploy(jj, project);
-      saveMark({ project, adminId: id, adminName: name, url, branch: jj.branch, databaseId: readToml('database_id') });
+      saveMark({ project, r2, adminId: id, adminName: name, url, branch: jj.branch, databaseId: readToml('database_id') });
       return { url };
     });
     return { id: j.id };
@@ -199,7 +236,7 @@ async function api(path, body) {
   if (path === '/s/redeploy') {
     const mark = loadMark(); if (!mark) return { error: '설치 기록이 없습니다.' };
     if (!job.done) return { error: '이미 다른 작업이 진행 중입니다.' };
-    const j = await runJob(async (jj) => { setToml({ name: mark.project }); const url = await deploy(jj, mark.project, mark.branch); saveMark({ ...mark, url: url || mark.url, branch: jj.branch }); return { url: url || mark.url }; });
+    const j = await runJob(async (jj) => { setToml({ name: mark.project }); await ensureDb(jj); const r2 = await ensureR2(jj, !!body.r2); const url = await deploy(jj, mark.project, mark.branch); saveMark({ ...mark, r2, url: url || mark.url, branch: jj.branch }); return { url: url || mark.url }; });
     return { id: j.id };
   }
   if (path === '/s/update') {
@@ -215,8 +252,9 @@ async function api(path, body) {
       if (!dbId) throw new Error('기존 데이터베이스(pinset)를 찾지 못했습니다. 처음 설치라면 "관리자 계정 만들기"로 진행하세요.');
       setToml({ name: project, database_id: dbId });
       await stepRun(jj, '데이터베이스 표 확인', `${WR} d1 execute pinset --remote --yes --file=schema.sql`, { allowFail: true, quiet: true });
+      const r2 = await ensureR2(jj, !!body.r2);
       const url = await deploy(jj, project);
-      saveMark({ project, adminId: String(body.adminId || 'admin'), adminName: '선생님', url, branch: jj.branch, databaseId: dbId });
+      saveMark({ project, r2, adminId: String(body.adminId || 'admin'), adminName: '선생님', url, branch: jj.branch, databaseId: dbId });
       return { url };
     });
     return { id: j.id };
@@ -252,6 +290,7 @@ a.big{display:block;text-align:center;background:#16a34a;color:#fff;border-radiu
 <p class="note">이 Cloudflare 계정에 이미 만들어진 핀셋질문 사이트와 데이터베이스가 있습니다. 학생 계정, 질문 기록, 업로드한 교재, 관리자 비밀번호는 그대로 유지됩니다.</p>
 <label>사이트 이름</label><input id="u-project" list="u-list" autocomplete="off"><datalist id="u-list"></datalist>
 <div class="note">Cloudflare 대시보드(Workers &amp; Pages)에 보이는 프로젝트 이름입니다.</div>
+<div class="r2box"></div>
 <button id="b-update" style="background:#16a34a">⬆️ 사이트 업데이트하기</button>
 <div class="note">새로 받은 파일(업데이트 zip)을 app 폴더에 덮어쓴 뒤 누르세요. 비밀번호는 바뀌지 않습니다.</div>
 <div class="err" id="e-found"></div>
@@ -266,6 +305,7 @@ a.big{display:block;text-align:center;background:#16a34a;color:#fff;border-radiu
 <label>비밀번호 (10자 이상, 영문+숫자 섞기)</label><input id="f-pw" type="password" autocomplete="new-password">
 <label>비밀번호 한 번 더</label><input id="f-pw2" type="password" autocomplete="new-password">
 <div class="note">이 비밀번호는 내 컴퓨터에서 암호화되어 서버에 저장됩니다. 잊으면 이 설치 프로그램을 다시 실행해 바꿀 수 있습니다.</div>
+<div class="r2box"></div>
 <div class="err" id="e-fresh"></div><button id="b-install">설치 시작</button><button class="sec hide" id="b-back3">← 사이트 업데이트 화면으로</button></div>
 
 <div id="v-inst" class="card hide"><b>이미 설치되어 있습니다</b>
@@ -288,6 +328,7 @@ a.big{display:block;text-align:center;background:#16a34a;color:#fff;border-radiu
 <div id="v-upd" class="card hide"><b>사이트 업데이트하기</b>
 <p class="note">업데이트 zip 안의 <b>app 폴더를 지금 이 app 폴더에 덮어쓴(병합한)</b> 뒤 아래 버튼을 누르세요. 이미 덮어썼다면 바로 시작하면 됩니다.</p>
 <div class="warn">학생 계정, 질문 기록, 업로드한 교재, 비밀번호는 그대로 유지됩니다. 업로드에 몇 분 걸리며, 끝나면 학생 기기에서는 사이트를 껐다 켜거나 새로고침을 두 번 하면 새 버전이 보입니다.</div>
+<div class="r2box"></div>
 <div class="err" id="e-upd"></div><button id="b-redeploy" style="background:#16a34a">업데이트 시작</button><button class="sec" id="b-back2">← 뒤로</button></div>
 
 <div id="v-run" class="card hide"><b id="t-run">진행 중…</b><p class="note">완료될 때까지 이 창과 검은 창을 닫지 마세요. 배포는 몇 분 걸립니다.</p><pre id="p-run"></pre><div class="err" id="e-run"></div></div>
@@ -301,6 +342,15 @@ const call=async(p,b)=>{const r=await fetch(p,{method:'POST',headers:{'x-t':T,'c
 const show=(...ids)=>{['v-boot','v-login','v-acct','v-found','v-fresh','v-inst','v-reset','v-upd','v-run','v-done'].forEach(x=>$(x).classList.toggle('hide',!ids.includes(x)));};
 const mark=(n)=>[1,2,3].forEach(i=>{$('s'+i).className='st '+(i<n?'ok':i==n?'on':'');});
 let INFO=null;
+function r2Boxes(){
+  const H={on:'<div class="note">교재 파일 저장소: <b>R2 사용 중</b>. 새로 올리는 교재 파일은 R2에 저장됩니다.</div>',
+  ready:'<div class="warn"><label style="margin:0;display:flex;gap:8px;align-items:flex-start;font-size:13px"><input type="checkbox" class="r2ck" style="width:auto;margin-top:2px"><span>새로 올리는 교재 파일을 R2에 저장 (무료 10GB)</span></label>이미 올린 교재는 그대로 둡니다. 요금이 나오지 않도록 9GB에서 업로드를 막습니다. 한 번 켜면 다음 업데이트부터는 자동으로 이어집니다.</div>',
+  off:'<div class="note">교재 파일은 데이터베이스(무료 500MB)에 저장됩니다. 더 많이 올리려면 Cloudflare 대시보드 → R2에서 R2를 켠 뒤 이 설치 창을 다시 여세요.</div>',
+  unknown:'<div class="note">R2 상태를 확인하지 못했습니다. 진행하면서 다시 확인합니다.</div>'};
+  document.querySelectorAll('.r2box').forEach(e=>{e.innerHTML=H[INFO.r2]||'';});
+  document.querySelectorAll('.r2ck').forEach(c=>{c.onchange=()=>document.querySelectorAll('.r2ck').forEach(x=>{x.checked=c.checked;});});
+}
+const r2=()=>[...document.querySelectorAll('.r2ck')].some(c=>c.checked);
 async function poll(onLine){for(;;){const j=await call('/s/job');onLine(j);if(j.done)return j;await new Promise(r=>setTimeout(r,1000));}}
 async function start(){
   mark(1);show('v-boot');
@@ -312,7 +362,7 @@ async function start(){
 }
 async function afterLogin(){
   show('v-boot');$('v-boot').textContent='설치 상태를 확인하는 중…';
-  INFO=await call('/s/info');
+  INFO=await call('/s/info');r2Boxes();
   if(INFO.mark){mark(4);$('t-inst').textContent='사이트 주소: '+(INFO.mark.url||'(기록 없음)')+'   ·   관리자 아이디: '+INFO.mark.adminId;const a=$('a-inst');a.textContent='사이트 열기 '+(INFO.mark.url||'');a.href=INFO.mark.url||'#';$('r-id').value=INFO.mark.adminId;show('v-inst');return;}
   $('f-project').value=INFO.defaultProject;
   if(INFO.dbExists){$('u-project').value=INFO.defaultProject;$('u-list').innerHTML=(INFO.projects||[]).map(x=>'<option value="'+x+'">').join('');$('b-back3').classList.remove('hide');const n=$('n-exist');n.classList.remove('hide');n.textContent='이미 만들어진 데이터베이스가 발견되었습니다. 이전과 같은 사이트 이름과 관리자 아이디로 입력하면 비밀번호만 바뀌고, 학생 계정과 질문 기록은 그대로 유지됩니다.'+(INFO.projects.length?' (기존 사이트: '+INFO.projects.join(', ')+')':'');mark(2);show('v-found');return;}
@@ -333,7 +383,7 @@ async function watch(title,n,doneTitle,after){
 }
 $('b-install').onclick=async()=>{
   const pw=$('f-pw').value;if(pw!==$('f-pw2').value){$('e-fresh').textContent='비밀번호 두 칸이 다릅니다.';return;}
-  const r=await call('/s/install',{project:$('f-project').value.trim().toLowerCase(),adminId:$('f-id').value,adminName:$('f-name').value,password:pw});
+  const r=await call('/s/install',{project:$('f-project').value.trim().toLowerCase(),adminId:$('f-id').value,adminName:$('f-name').value,password:pw,r2:r2()});
   if(r.error){$('e-fresh').textContent=r.error;return;}
   watch('설치 중…',3,'설치 완료',(res)=>'<p class="note">사이트 주소</p><a class="big" target="_blank" href="'+(res.url||'#')+'">'+(res.url||'(Cloudflare 대시보드에서 확인)')+'</a><div class="warn">① 위 주소로 접속해 관리자 아이디/비밀번호로 로그인<br>② 홈 화면 아래 “관리자 화면” → “학생 계정”에서 학생 계정 만들기<br>③ Cloudflare 계정에 2단계 인증 켜기<br>④ 이 폴더(특히 app 폴더)는 지우지 마세요. 나중에 수정·비밀번호 변경에 필요합니다.<br>처음 만든 사이트는 보안 인증서 준비에 몇 분~십수 분 걸려 접속 오류가 날 수 있습니다.</div>');
 };
@@ -344,14 +394,14 @@ $('b-reset').onclick=async()=>{
 };
 $('b-go-fresh').onclick=()=>{show('v-fresh');};
 $('b-back3').onclick=()=>show('v-found');
-$('b-update').onclick=async()=>{const r=await call('/s/update',{project:$('u-project').value.trim().toLowerCase()});if(r.error){$('e-found').textContent=r.error;return;}
+$('b-update').onclick=async()=>{const r=await call('/s/update',{project:$('u-project').value.trim().toLowerCase(),r2:r2()});if(r.error){$('e-found').textContent=r.error;return;}
   watch('사이트 올리는 중…',3,'업데이트했습니다',(res)=>'<p class="note">학생 기기에서는 사이트를 껐다 켜거나 새로고침을 두 번 하면 새 버전이 보입니다.</p><a class="big" target="_blank" href="'+(res.url||'#')+'">'+(res.url||'')+'</a>');};
 $('b-go-reset').onclick=()=>{$('e-reset').textContent='';show('v-reset');};
 $('b-go-upd').onclick=()=>{$('e-upd').textContent='';show('v-upd');};
 $('b-back1').onclick=()=>show('v-inst');
 $('b-back2').onclick=()=>show('v-inst');
 $('b-quit0').onclick=()=>$('b-quit').onclick();
-$('b-redeploy').onclick=async()=>{const r=await call('/s/redeploy');if(r.error){$('e-upd').textContent=r.error;return;}
+$('b-redeploy').onclick=async()=>{const r=await call('/s/redeploy',{r2:r2()});if(r.error){$('e-upd').textContent=r.error;return;}
   watch('사이트 올리는 중…',3,'다시 올렸습니다',(res)=>'<a class="big" target="_blank" href="'+(res.url||'#')+'">'+(res.url||'')+'</a>');};
 $('b-quit').onclick=async()=>{await call('/s/quit');document.body.innerHTML='<div class="wrap"><div class="card">설치 창을 닫았습니다. 이 브라우저 탭은 닫아도 됩니다.</div></div>';};
 start();

@@ -45,7 +45,16 @@ const Q_FILE_KEEP_DAYS = 30;          // 답변 완료 후 첨부를 보관하�
 const SHARE_DAYS = 30;                // 공유 링크 유효 기간
 const SHARE_MAX_BYTES = 1500000;
 const IMG_TYPES = ['image/webp', 'image/jpeg', 'image/png'];
-const BOOK_FILE_MAX_BYTES = 1800000;  // 교재 문제·해설 파일 1개 (D1 한 줄 한도 약 2MB 안쪽)
+// 교재 파일(문제 이미지·해설) 저장 위치: R2 바인딩(FILES)이 있으면 새 파일은 R2, 없으면 예전처럼 D1 의 images 표.
+//  - R2 에 있는 파일은 r2_files 표에 한 줄씩 적고, 이미 D1 에 올린 교재는 그대로 D1 에서 읽습니다.
+//  - 무료 범위(10GB)를 넘어 요금이 나오지 않도록 합계가 R2_LIMIT_MB(기본 9000MB)에 닿으면 업로드를 거부합니다. 합계는 settings 의 r2_bytes 에 둡니다.
+const BOOK_FILE_MAX_BYTES = 1800000;  // D1 에 넣을 때 파일 1개 (한 줄 한도 약 2MB 안쪽)
+const R2_FILE_MAX_BYTES = 5000000;    // R2 에 넣을 때 파일 1개
+const R2_LIMIT_MB = 9000;
+const fileMax = (env) => (env.FILES ? R2_FILE_MAX_BYTES : BOOK_FILE_MAX_BYTES);
+const r2Limit = (env) => (Number(env.R2_LIMIT_MB) || R2_LIMIT_MB) * 1e6;
+const r2Key = (book, kind, item) => `${book}/${kind}/${item}`;
+const R2_OFF = () => J({ error: '파일 저장소(R2)가 사이트에 연결되어 있지 않습니다. 설치 프로그램에서 사이트를 다시 업데이트해 주세요.', code: 'r2_off' }, 503);
 // 해설은 이미지(jpg/png/webp) 또는 PDF. PDF는 서버에서 열어 보지 않고 그대로 저장하며, 화면 그리기·글자 추출은 브라우저(pdf.js)가 합니다.
 const isPdf = (buf) => { const b = new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)); for (let i = 0; i + 4 < b.length; i++) if (b[i] === 0x25 && b[i + 1] === 0x50 && b[i + 2] === 0x44 && b[i + 3] === 0x46 && b[i + 4] === 0x2d) return true; return false; };
 // 사이트 파일에 들어 있는 "기본 포함" 교재의 해설을 관리자가 새로 올리면 images 표에 저장하고, 어떤 문항이 바뀌었는지는 settings 의 xov:<교재> 에 {문항ID: {f:"pdf"|"img", v:올린시각}} 로 적어 둡니다.
@@ -60,6 +69,7 @@ async function ensureTables(db) {
     db.prepare('CREATE INDEX IF NOT EXISTS shares_q ON shares (question_id)'),
     db.prepare('CREATE TABLE IF NOT EXISTS grades (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, book_id TEXT NOT NULL, title TEXT NOT NULL, total INTEGER NOT NULL, graded INTEGER NOT NULL, correct INTEGER NOT NULL, pending INTEGER NOT NULL, taken INTEGER NOT NULL, data TEXT NOT NULL)'),
     db.prepare('CREATE INDEX IF NOT EXISTS grades_u ON grades (user_id, taken)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS r2_files (book_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL, type TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (book_id, kind, item_id))'),
   ]);
   _tablesReady = true;
 }
@@ -67,13 +77,27 @@ const toBytes = (d) => (d instanceof ArrayBuffer ? new Uint8Array(d) : Uint8Arra
 const imgType = (request) => { const t = (request.headers.get('content-type') || '').split(';')[0].trim(); return IMG_TYPES.includes(t) ? t : ''; };
 const qIdsWhere = (where) => `SELECT id FROM questions WHERE ${where}`;
 
-export async function onRequest({ request, env }) {
+// D1 이 돌려준 오류를 관리자가 알아볼 수 있는 안내로 바꿉니다. (문구: developers.cloudflare.com/d1/observability/debug-d1)
+const DB_LIMIT_MB = 500;              // 무료 플랜 DB 1개 한도. 유료 플랜이면 환경변수 DB_LIMIT_MB 로 바꿉니다(예: 10000).
+function dbError(e) {
+  const s = String((e && e.message) || e) + ' ' + String((e && e.cause && e.cause.message) || '');
+  if (/maximum DB size|maximum account storage|SQLITE_FULL|disk is full/i.test(s)) return J({ error: '서버 저장 공간(DB 용량)이 가득 찼습니다.', code: 'db_full' }, 507);
+  if (/daily row (read|write) limit/i.test(s)) return J({ error: '오늘 쓸 수 있는 서버 사용량을 모두 썼습니다. 한국 시각 오전 9시 이후에 다시 시도해 주세요.', code: 'db_daily' }, 503);
+  if (/overloaded/i.test(s)) return J({ error: '서버가 잠시 붐빕니다. 잠시 뒤 다시 시도해 주세요.', code: 'db_busy' }, 503);
+  return J({ error: '서버 오류 500', code: 'server' }, 500);
+}
+export async function onRequest(ctx) {
+  try { return await handle(ctx); }
+  catch (e) { console.error(ctx.request.method, new URL(ctx.request.url).pathname, e); return dbError(e); }
+}
+
+async function handle({ request, env }) {
   const url = new URL(request.url);
   const p = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   const m = request.method;
   const db = env.DB;
   if (!db) return ERR(500, 'DB 바인딩이 없습니다.');
-  try { await ensureTables(db); } catch (e) { return ERR(500, '데이터베이스 표를 준비하지 못했습니다.'); }
+  try { await ensureTables(db); } catch (e) { const r = dbError(e); return r.status === 500 ? ERR(500, '데이터베이스 표를 준비하지 못했습니다.') : r; }
 
   // ---- login (no auth)
   if (p[0] === 'login' && m === 'POST') {
@@ -168,6 +192,13 @@ export async function onRequest({ request, env }) {
     return new Response('[' + r.results.map(x => x.data).join(',') + ']', { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' } });
   }
   if (p[0] === 'img' && p.length === 4 && m === 'GET') {
+    const f = await db.prepare('SELECT type FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?').bind(p[1], p[2], p[3]).first();
+    if (f) {
+      if (!env.FILES) return R2_OFF();
+      const o = await env.FILES.get(r2Key(p[1], p[2], p[3]));
+      if (!o) return new Response('not found', { status: 404 });
+      return new Response(o.body, { headers: { 'content-type': (o.httpMetadata && o.httpMetadata.contentType) || f.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' } });
+    }
     const r = await db.prepare('SELECT type, data FROM images WHERE book_id = ? AND kind = ? AND item_id = ?').bind(p[1], p[2], p[3]).first();
     if (!r) return new Response('not found', { status: 404 });
     const bytes = r.data instanceof ArrayBuffer ? new Uint8Array(r.data) : Uint8Array.from(r.data);
@@ -386,6 +417,17 @@ export async function onRequest({ request, env }) {
       return J({ ok: true });
     }
 
+    if (p[1] === 'usage' && m === 'GET') {
+      let r2 = null;
+      if (env.FILES) {
+        // 합계를 목록에서 다시 계산해, 중간에 끊긴 업로드로 생긴 오차를 바로잡습니다.
+        await db.prepare("INSERT INTO settings (k, v) VALUES ('r2_bytes', (SELECT CAST(COALESCE(SUM(bytes), 0) AS TEXT) FROM r2_files)) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run();
+        const u = await db.prepare("SELECT v FROM settings WHERE k = 'r2_bytes'").first();
+        r2 = { bytes: Number(u && u.v) || 0, limit: r2Limit(env) };
+      }
+      const r = await db.prepare('SELECT 1').all();
+      return J({ bytes: Number(r.meta && r.meta.size_after) || 0, limit: (Number(env.DB_LIMIT_MB) || DB_LIMIT_MB) * 1e6, r2, fileMax: fileMax(env) });
+    }
     if (p[1] === 'books' && !p[2] && m === 'POST') {
       const b = await body(request);
       if (!okId(b.id) || !clip(b.title, 100).trim()) return ERR(400, '교재 코드/이름이 올바르지 않습니다.');
@@ -411,27 +453,47 @@ export async function onRequest({ request, env }) {
       const buf = await request.arrayBuffer();
       const pdf = ct === 'application/pdf';
       if (!buf.byteLength) return ERR(400, '파일이 비어 있습니다.');
-      if (buf.byteLength > BOOK_FILE_MAX_BYTES) return ERR(413, pdf ? 'PDF가 1.8MB보다 큽니다. 문항별로 나누거나 용량을 줄여 다시 올려 주세요.' : '이미지가 너무 큽니다.');
+      if (buf.byteLength > fileMax(env)) return ERR(413, pdf ? 'PDF가 ' + fileMax(env) / 1e6 + 'MB보다 큽니다. 문항별로 나누거나 용량을 줄여 다시 올려 주세요.' : '이미지가 너무 큽니다.');
       if (pdf && (kind !== 'expl' || !isPdf(buf))) return ERR(400, kind !== 'expl' ? 'PDF는 해설에만 올릴 수 있습니다.' : 'PDF 파일이 아닙니다.');
       const type = pdf ? 'application/pdf' : (IMG_TYPES.includes(ct) ? ct : 'image/jpeg');
       const fmt = pdf ? 'pdf' : 'img';
       const ver = Date.now();   // 같은 문항 해설을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
       const bk = await db.prepare('SELECT id FROM books WHERE id = ?').bind(bookId).first();
-      const st = [db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf)];
+      if (!bk && kind === 'expl' && !okJsonKey(itemId)) return ERR(400, '문항 ID에 쓸 수 없는 글자가 있습니다.');
+      const old = await db.prepare("SELECT (SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?) AS bytes, (SELECT v FROM settings WHERE k = 'r2_bytes') AS used").bind(bookId, kind, itemId).first();
+      const inR2 = !!(old && old.bytes != null), key = r2Key(bookId, kind, itemId);
+      if (inR2 && !env.FILES) return R2_OFF();
+      let st;
+      if (env.FILES) {
+        if ((Number(old && old.used) || 0) - (inR2 ? old.bytes : 0) + buf.byteLength > r2Limit(env)) return J({ error: `교재 파일 저장 공간이 한도(${r2Limit(env) / 1e9}GB)에 닿았습니다. 요금이 나오지 않도록 업로드를 막았습니다.`, code: 'r2_full' }, 507);
+        try { await env.FILES.put(key, buf, { httpMetadata: { contentType: type } }); }
+        catch (e) { console.error('R2 put', key, e); return J({ error: '파일 저장소(R2)에 저장하지 못했습니다. 잠시 뒤 다시 시도해 주세요.', code: 'r2' }, 502); }
+        st = [
+          db.prepare("INSERT INTO settings (k, v) VALUES ('r2_bytes', CAST(? - COALESCE((SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?), 0) AS TEXT)) ON CONFLICT(k) DO UPDATE SET v = CAST(CAST(settings.v AS INTEGER) + CAST(excluded.v AS INTEGER) AS TEXT)").bind(buf.byteLength, bookId, kind, itemId),
+          db.prepare('INSERT OR REPLACE INTO r2_files (book_id, kind, item_id, type, bytes) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf.byteLength),
+          db.prepare('DELETE FROM images WHERE book_id = ? AND kind = ? AND item_id = ?').bind(bookId, kind, itemId),   // 예전에 D1 에 있던 같은 파일은 비웁니다.
+        ];
+      } else st = [db.prepare('INSERT OR REPLACE INTO images (book_id, kind, item_id, type, data) VALUES (?, ?, ?, ?, ?)').bind(bookId, kind, itemId, type, buf)];
       if (bk) {
         // 업로드 교재: 문항 정보에 "해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지 해설과 PDF 해설이 섞여도 됨)
         st.push(kind === 'expl'
           ? db.prepare("UPDATE book_items SET data = json_set(data, '$.he', 1, '$.ef', ?, '$.ev', ?) WHERE book_id = ? AND item_id = ?").bind(fmt, ver, bookId, itemId)
           : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1) WHERE book_id = ? AND item_id = ?").bind(bookId, itemId));
       } else if (kind === 'expl') {
-        if (!okJsonKey(itemId)) return ERR(400, '문항 ID에 쓸 수 없는 글자가 있습니다.');
         st.push(db.prepare("INSERT INTO settings (k, v) VALUES (?, json_object(?, json_object('f', ?, 'v', ?))) ON CONFLICT(k) DO UPDATE SET v = json_set(v, ?, json_object('f', ?, 'v', ?))").bind('xov:' + bookId, itemId, fmt, ver, '$."' + itemId + '"', fmt, ver));
       }
-      await db.batch(st);
+      try { await db.batch(st); }
+      catch (e) { if (env.FILES && !inR2) { try { await env.FILES.delete(key); } catch (_) {} } throw e; }   // 기록하지 못한 파일은 R2 에 남기지 않습니다.
       return J({ ok: true, fmt });
     }
     if (p[1] === 'books' && p[2] && !p[3] && m === 'DELETE') {
+      // R2 파일을 먼저 지웁니다. 중간에 실패해도 목록(r2_files)이 남아 있어 다시 누르면 이어서 지웁니다.
+      const rf = (await db.prepare('SELECT kind, item_id FROM r2_files WHERE book_id = ?').bind(p[2]).all()).results;
+      if (rf.length && !env.FILES) return R2_OFF();
+      for (let i = 0; i < rf.length; i += 1000) await env.FILES.delete(rf.slice(i, i + 1000).map(x => r2Key(p[2], x.kind, x.item_id)));
       await db.batch([
+        db.prepare("UPDATE settings SET v = CAST(CAST(v AS INTEGER) - COALESCE((SELECT SUM(bytes) FROM r2_files WHERE book_id = ?), 0) AS TEXT) WHERE k = 'r2_bytes'").bind(p[2]),
+        db.prepare('DELETE FROM r2_files WHERE book_id = ?').bind(p[2]),
         db.prepare('DELETE FROM images WHERE book_id = ?').bind(p[2]), db.prepare('DELETE FROM book_items WHERE book_id = ?').bind(p[2]),
         db.prepare('DELETE FROM states WHERE book_id = ?').bind(p[2]),
         db.prepare('DELETE FROM shares WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]), db.prepare('DELETE FROM q_files WHERE question_id IN (SELECT id FROM questions WHERE book_id = ?)').bind(p[2]),

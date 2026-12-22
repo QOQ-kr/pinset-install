@@ -44,6 +44,15 @@ CREATE TABLE IF NOT EXISTS images (
   data BLOB NOT NULL,
   PRIMARY KEY (book_id, kind, item_id)
 );
+-- 교재 파일을 R2 에 저장할 때의 목록 (R2 를 쓰지 않으면 비어 있음)
+CREATE TABLE IF NOT EXISTS r2_files (
+  book_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  PRIMARY KEY (book_id, kind, item_id)
+);
 CREATE TABLE IF NOT EXISTS states (
   user_id INTEGER NOT NULL,
   book_id TEXT NOT NULL,

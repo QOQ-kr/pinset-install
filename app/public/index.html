@@ -441,7 +441,7 @@
      *  - 좌표는 모두 그 그림 기준 0~1 비율이라 기존 네모 형광펜 그리기 코드에 그대로 넘길 수 있습니다.
      *  - 줄 형광펜 저장 형식: { t:'line', page(1부터), line(그 쪽의 0부터 줄 번호), c:'y'|'p'|'s', tx:'그 줄 앞 40자' }
      *************************************************************************/
-    const PDF_MAX_BYTES = 1800000;      // 서버 한도와 같음 (D1 한 줄 약 2MB)
+    let PDF_MAX_BYTES = 1800000;        // 파일 1개 한도. 서버가 알려 준 값(fileMax)으로 바뀝니다: D1 1.8MB, R2 5MB
     const PDF_MAX_PAGES = 12;           // 해설 한 문항에 그리는 최대 쪽 수
     const PDF_MAX_AREA = 16000000;      // 이어 붙인 그림 최대 픽셀 수 (아이폰·아이패드 캔버스 한도 안쪽)
     const PDFX = new Map();             // `${book}/${item}` -> Promise<layout>
@@ -674,7 +674,7 @@
     const clean = (o) => JSON.parse(JSON.stringify(o));
     const ME_KEY = 'pk_me';
 
-    class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+    class ApiError extends Error { constructor(status, msg, code) { super(msg); this.status = status; this.code = code || ''; } }
     async function api(method, path, body, opts = {}) {
       const init = { method, credentials: 'same-origin', headers: {} };
       if (body !== undefined) {
@@ -688,7 +688,7 @@
       try { data = await res.json(); } catch (_) {}
       if (!res.ok) {
         if (res.status === 401 && !opts.noAuthRedirect) expireSession();
-        throw new ApiError(res.status, (data && data.error) || ('오류 ' + res.status));
+        throw new ApiError(res.status, (data && data.error) || ('오류 ' + res.status), data && data.code);
       }
       return data;
     }
@@ -3795,27 +3795,28 @@
                 <span id="bk-progress" class="text-xs text-gray-600 font-semibold"></span>
               </div>
             </form>
-            <p class="text-xs text-gray-500">업로드한 교재는 서버에 저장되어 모든 학생에게 바로 보입니다. 파일 이름을 <b>문항ID</b>로 맞추면 연결됩니다 (예: A001.jpg, A001.pdf). 1.8MB를 넘는 이미지는 자동으로 줄여 올리고, <b>PDF는 줄일 수 없으니 한 파일 1.8MB 이하</b>로 만들어 주세요. 업로드가 끝날 때까지 이 화면을 닫지 마세요.</p>
+            <p class="text-xs text-gray-500">업로드한 교재는 서버에 저장되어 모든 학생에게 바로 보입니다. 파일 이름을 <b>문항ID</b>로 맞추면 연결됩니다 (예: A001.jpg, A001.pdf). 1.8MB를 넘는 이미지는 자동으로 줄여 올리고, <b>PDF는 줄일 수 없으니 한 파일 <span id="bk-filemax">${mb(PDF_MAX_BYTES)}</span> 이하</b>로 만들어 주세요. 업로드가 끝날 때까지 이 화면을 닫지 마세요.</p>
             <p class="text-xs text-gray-500"><b>해설을 PDF로 올리면</b> 학생 화면에서 글자를 고를 수 있고, 형광펜을 한 줄씩 눌러 칠합니다. 해설 PDF는 문항마다 한 파일(그 문항 해설만)로 만들고, "Step 1", "STEP 2", "①"처럼 줄 첫머리에 단계를 적으면 단계별로 나뉘어 보입니다. 글자 없이 사진만 들어 있는 PDF는 이미지처럼 네모 형광펜으로 칠합니다.</p>
           </div>
           <div class="bg-white rounded-2xl p-5 card-shadow space-y-2">
             <h2 class="text-base font-bold mb-1">등록된 교재 (${allBooks.length})</h2>
+            <div id="bk-usage" class="mb-2"></div>
             <p class="text-xs text-gray-500 mb-2"><b>해설 올리기</b>는 이미 등록된 교재에 해설을 더하거나 바꿉니다. 해설 PDF·이미지 여러 개를 zip 하나로 묶어 한 번에 올릴 수 있고, 같은 문항 해설이 이미 있으면 새 파일로 바뀝니다 (학생 형광펜은 남지만 위치가 맞지 않을 수 있습니다).</p>
             <p class="text-xs text-gray-500 mb-2"><b>숨기기</b>는 학생 화면에서만 빼고 학생 기록은 그대로 두며, 언제든 복원할 수 있습니다. <b>삭제</b>는 이 교재에 대한 학생들의 형광펜·오답노트·질문까지 지우며 되돌릴 수 없습니다. "업로드" 교재는 서버에서 완전히 지워지고, "기본 포함" 교재는 사이트 파일이 남아 있어 목록에서만 치워집니다.</p>
             ${allBooks.map(b => `
-              <div class="flex items-center justify-between gap-2 p-3 rounded-xl bg-gray-50 border">
+              <div class="p-3 rounded-xl bg-gray-50 border" data-bk-row="${escapeHtml(b.id)}"><div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="min-w-0">
                   <div class="font-bold text-sm">${escapeHtml(b.title)} <span class="text-xs text-gray-400">(${escapeHtml(b.id)})</span> <span class="text-[11px] px-1.5 py-0.5 rounded ${b.hosted ? 'bg-sky-100 text-sky-700' : 'bg-emerald-100 text-emerald-700'}">${b.hosted ? '기본 포함' : '업로드'}</span>${HIDDEN.has(b.id) ? ' <span class="text-[11px] px-1.5 py-0.5 rounded bg-gray-200 text-gray-600">숨김</span>' : ''}</div>
                   <div class="text-xs text-gray-500">문항 ${b.count || 0}개 · 대단원 ${(b.units || []).length}개</div>
                 </div>
                 <div class="flex flex-wrap justify-end items-center gap-1.5 shrink-0">
-                  <span data-bk-expl-prog="${escapeHtml(b.id)}" class="text-[11px] text-gray-600 font-semibold">${escapeHtml(BK_EXPL_MSG[b.id] || '')}</span>
                   <label class="px-3 py-1.5 rounded-lg bg-sky-100 text-sky-800 text-xs font-bold cursor-pointer" title="문항ID.pdf / 문항ID.jpg 파일이나, 그 파일들을 묶은 zip을 고르세요">해설 올리기<input type="file" data-bk-expl="${escapeHtml(b.id)}" accept=".zip,.pdf,.jpg,.jpeg,.png,.webp" multiple class="hidden" /></label>
                   ${HIDDEN.has(b.id)
                     ? `<button type="button" data-bk-hosted="${escapeHtml(b.id)}" data-mode="show" class="px-3 py-1.5 rounded-lg bg-brand-50 text-brand-700 text-xs font-bold">복원</button>`
                     : `<button type="button" data-bk-hosted="${escapeHtml(b.id)}" data-mode="hide" class="px-3 py-1.5 rounded-lg bg-gray-200 text-gray-700 text-xs font-bold">숨기기</button>`}
                   <button type="button" data-bk-del="${escapeHtml(b.id)}" data-hosted="${b.hosted ? '1' : ''}" class="px-3 py-1.5 rounded-lg bg-rose-100 text-rose-700 text-xs font-bold">삭제</button>
-                </div>
+                </div></div>
+                <div data-bk-expl-prog="${escapeHtml(b.id)}" class="mt-1 text-[11px] text-gray-600 font-semibold" style="overflow-wrap:anywhere">${escapeHtml(BK_EXPL_MSG[b.id] || '')}</div>
               </div>`).join('')}
           </div>
           ${removedBooks.length ? `<div class="bg-white rounded-2xl p-5 card-shadow space-y-2">
@@ -3927,28 +3928,59 @@
     }
     // 서버에 한 파일씩 올림 (동시에 4개). 실패한 파일 이름과 까닭을 돌려줍니다.
     async function uploadBookFiles(bookId, jobs, onProg) {
-      let done = 0, next = 0; const failed = [];
+      let done = 0, next = 0, okN = 0, row5 = 0; const failed = []; failed.halt = '';
       const worker = async () => {
-        while (next < jobs.length) {
+        while (next < jobs.length && !failed.halt) {
           const j = jobs[next++];
           try {
             const raw = j.f instanceof Blob ? j.f : await j.f.async('blob');
             let blob;
             if (j.pdf) {
-              if (raw.size > PDF_MAX_BYTES) throw new Error('1.8MB 초과');
+              if (raw.size > PDF_MAX_BYTES) throw new Error(mb(PDF_MAX_BYTES) + ' 초과');
               blob = new Blob([raw], { type: 'application/pdf' });
             } else {
               const type = /png$/i.test(j.name) ? 'image/png' : /webp$/i.test(j.name) ? 'image/webp' : 'image/jpeg';
               blob = await shrinkImage(new Blob([raw], { type }), 1700000);
             }
             await api('PUT', `/api/admin/img/${bookId}/${j.kind}/${encodeURIComponent(j.id)}`, blob, { type: blob.type });
-          } catch (e) { failed.push({ name: j.name, reason: (e && e.message) || '' }); }
+            okN++; row5 = 0;
+          } catch (e) {
+            failed.push({ name: j.name, reason: (e && e.message) || '' });
+            // 용량·하루 한도가 찼거나 서버 오류가 이어지면 남은 파일도 모두 실패하므로 바로 멈춥니다.
+            if (e && (e.code === 'db_full' || e.code === 'db_daily' || e.code === 'r2_full' || e.code === 'r2_off')) failed.halt = e.message;
+            else if (e && e.status >= 500 && ++row5 >= 10) failed.halt = '서버 오류가 계속되어 업로드를 멈췄습니다.';
+            else if (e && e.status === 401) failed.halt = '로그인이 만료되었습니다.';
+          }
           done++;
           if (onProg && (done % 5 === 0 || done === jobs.length)) onProg(done, jobs.length, failed.length);
         }
       };
       await Promise.all([worker(), worker(), worker(), worker()]);
+      failed.ok = okN; failed.lost = jobs.length - okN;
       return failed;
+    }
+    const failSummary = (fl) => fl.halt ? `${fl.halt} ${fl.ok}개는 저장했고 ${fl.lost}개는 올리지 못했습니다.${/공간/.test(fl.halt) ? ' 쓰지 않는 교재를 삭제하거나 파일 용량을 줄인 뒤 다시 올려 주세요.' : ''}` : `실패 ${fl.length}개: ${failText(fl)}`;
+    // 서버(DB) 저장 공간
+    const mb = (n) => n >= 1e9 ? +(n / 1e9).toFixed(1) + 'GB' : (n / 1e6 < 10 ? +(n / 1e6).toFixed(1) : Math.round(n / 1e6)) + 'MB';
+    async function dbUsage() { try { const u = await api('GET', '/api/admin/usage'); if (u && u.fileMax) PDF_MAX_BYTES = u.fileMax; return u && u.bytes && u.limit ? u : null; } catch (_) { return null; } }
+    async function showDbUsage() {
+      const u = await dbUsage(), el = document.getElementById('bk-usage');
+      if (!el || !u) return;
+      const fm = document.getElementById('bk-filemax'); if (fm) fm.textContent = mb(PDF_MAX_BYTES);
+      const bar = (label, x, warn) => { const pct = Math.min(100, Math.round(x.bytes / x.limit * 100)), hot = pct >= 80; return `<div class="flex items-center justify-between text-xs font-bold ${hot ? 'text-rose-600' : 'text-gray-600'}"><span>${label}</span><span>${mb(x.bytes)} / ${mb(x.limit)} (${pct}%)</span></div>
+        <div class="mt-1 h-2 rounded-full bg-gray-200 overflow-hidden"><div class="h-2 rounded-full ${hot ? 'bg-rose-600' : 'bg-brand-600'}" style="width:${pct}%"></div></div>
+        ${hot ? `<div class="mt-1 text-[11px] text-rose-600">${warn}</div>` : ''}`; };
+      const dbWarn = '가득 차면 학생의 형광펜·질문이 저장되지 않을 수 있습니다.';
+      el.innerHTML = u.r2
+        ? bar('교재 파일 (R2)', u.r2, '한도에 닿으면 요금이 나오지 않도록 업로드를 막습니다. 쓰지 않는 교재를 삭제해 주세요.') + '<div class="mt-2"></div>' + bar('학생 기록·문항 목록·이전에 올린 교재 (DB)', u, dbWarn)
+        : bar('서버 저장 공간', u, '가득 차면 교재를 더 올릴 수 없고, ' + dbWarn.slice(6));
+    }
+    // 올릴 파일이 남은 공간보다 크면 알려 줄 문구 (넉넉하면 빈 문자열). 큰 이미지는 줄여서 올라가므로 한 파일을 최대 PDF_MAX_BYTES 로 셉니다.
+    async function spaceWarning(jobs) {
+      const all = await dbUsage(); if (!all) return '';
+      const u = all.r2 || all;
+      const need = jobs.reduce((a, j) => a + Math.min(PDF_MAX_BYTES, j.f.size || (j.f._data && j.f._data.uncompressedSize) || 0), 0), free = Math.max(0, u.limit - u.bytes);
+      return need > free ? `서버 저장 공간이 부족할 수 있습니다. 올릴 파일은 약 ${mb(need)}, 남은 공간은 약 ${mb(free)}입니다. 공간이 차면 업로드가 중간에 멈춥니다.` : '';
     }
     const BK_EXPL_MSG = {};   // 교재 목록 옆 "해설 올리기" 결과 안내 (화면을 다시 그려도 남김)
     const failText = (failed) => failed.slice(0, 8).map(x => x.name + (x.reason ? ` (${x.reason})` : '')).join(', ') + (failed.length > 8 ? ` 외 ${failed.length - 8}개` : '');
@@ -4061,6 +4093,7 @@
       }
 
       if (adminTab === 'books') {
+        showDbUsage();
         const bf = document.getElementById('adm-book-form');
         if (bf) bf.onsubmit = async (e) => {
           e.preventDefault();
@@ -4093,12 +4126,14 @@
               const answer = o.answer ? String(o.answer) : '';
               return { id, ord: idx + 1, unit, kind, no: Number(o.no || o.number || idx + 1), source: o.source || '', points: o.points || '', answer, answer_raw: o.answer_raw || '', is_choice: /^[①-⑤]$/.test(answer) || o.is_choice === true || o.is_choice === 'true' || o.is_choice === '1', pn: String(o.problem_norm || o.pn || '').slice(0, 2500), en: String(o.expl_norm || o.en || '').slice(0, 2500), hp: 0, he: 0 };
             });
-            const byId = new Map(items.map(i => [i.id, i]));
             const jobs = [];
             let unmatchedN = 0, pdfN = 0;
             if (probFile) { const r = await matchBookFiles(await zipImages(probFile), items, 'prob'); jobs.push(...r.jobs); unmatchedN += r.unmatched.length; }
             if (explFile) { const r = await matchBookFiles(await zipImages(explFile), items, 'expl'); jobs.push(...r.jobs); unmatchedN += r.unmatched.length; }
-            jobs.forEach(j => { const it = byId.get(j.id); if (j.kind === 'prob') it.hp = 1; else { it.he = 1; it.ef = j.pdf ? 'pdf' : 'img'; if (j.pdf) pdfN++; } });
+            pdfN = jobs.filter(j => j.kind === 'expl' && j.pdf).length;   // 문제·해설 있음 표시(hp·he)는 파일이 실제로 저장될 때 서버가 적습니다.
+            const warn = await spaceWarning(jobs);
+            if (warn && !(await showConfirmModal({ title: '저장 공간 부족', message: warn, confirmText: '그래도 올리기' }))) { prog.textContent = '업로드를 취소했습니다.'; btn.disabled = false; return; }
+            delete BK_EXPL_MSG[bookId];
             const units = [...unitMap.entries()].map(([code, name]) => ({ code, name }));
             await api('POST', '/api/admin/books', { id: bookId, title, scheme, units });
             created = true;
@@ -4109,8 +4144,9 @@
             const fl = await uploadBookFiles(bookId, jobs, (d, n, f) => { prog.textContent = `파일 업로드 ${d}/${n}${f ? ` (실패 ${f})` : ''}`; });
             delete BOOK_ITEMS[bookId];
             await loadAppData();
-            prog.textContent = (fl.length ? `완료 (파일 ${fl.length}개 실패: ${failText(fl)} — 실패한 해설은 교재 목록의 "해설 올리기"로 다시 올릴 수 있습니다)` : `완료! (파일 ${jobs.length}개${pdfN ? `, 그중 PDF 해설 ${pdfN}개` : ''})`) + (unmatchedN ? ` · 문항 ID와 이름이 맞지 않아 건너뛴 파일 ${unmatchedN}개` : '');
-            showToast('교재 등록이 완료되었습니다.');
+            prog.textContent = (fl.halt ? failSummary(fl) : fl.length ? `완료 (파일 ${fl.length}개 실패: ${failText(fl)} — 실패한 해설은 교재 목록의 "해설 올리기"로 다시 올릴 수 있습니다)` : `완료! (파일 ${jobs.length}개${pdfN ? `, 그중 PDF 해설 ${pdfN}개` : ''})`) + (unmatchedN ? ` · 문항 ID와 이름이 맞지 않아 건너뛴 파일 ${unmatchedN}개` : '');
+            if (fl.length) BK_EXPL_MSG[bookId] = prog.textContent;   // 화면을 다시 그려도 교재 옆에 남깁니다.
+            showToast(fl.halt ? '업로드가 중간에 멈췄습니다. 교재 목록의 안내를 확인하세요.' : fl.length ? `교재를 등록했지만 파일 ${fl.length}개가 실패했습니다.` : '교재 등록이 완료되었습니다.', !!fl.length);
             render();
           } catch (err) {
             console.error(err);
@@ -4136,16 +4172,17 @@
             const { jobs, unmatched } = await matchBookFiles(entries, items, 'expl');
             say('');
             if (!jobs.length) { say(entries.length ? `파일 이름이 문항 ID와 맞지 않습니다 (예: ${unmatched[0] || ''}). 이름을 A001.pdf 처럼 바꿔 주세요.` : ''); showToast(entries.length ? '파일 이름이 문항 ID와 맞지 않습니다. 예: A001.pdf' : '이미지(jpg·png·webp)나 PDF 파일이 없습니다.', true); return; }
+            const warn = await spaceWarning(jobs);   // 파일 1개 한도(PDF_MAX_BYTES)도 여기서 새로 받습니다.
             const nPdf = jobs.filter(j => j.pdf).length, have = jobs.filter(j => (items.find(i => String(i.id) === j.id) || {}).has_expl).length;
             const big = jobs.filter(j => j.pdf && (j.f.size || (j.f._data && j.f._data.uncompressedSize) || 0) > PDF_MAX_BYTES).length;
-            const ok = await showConfirmModal({ title: '해설 올리기', message: `${bookTitleOf(bookId)}에 해설 ${jobs.length}개를 올립니다. (PDF ${nPdf}개 · 이미지 ${jobs.length - nPdf}개)${have ? ` 이 중 ${have}개는 이미 있는 해설을 새 파일로 바꿉니다.` : ''}${unmatched.length ? ` 문항 ID와 이름이 맞지 않는 파일 ${unmatched.length}개는 건너뜁니다.` : ''}${big ? ` 1.8MB가 넘는 PDF ${big}개는 올라가지 않습니다.` : ''}`, confirmText: '올리기' });
+            const ok = await showConfirmModal({ title: '해설 올리기', message: `${bookTitleOf(bookId)}에 해설 ${jobs.length}개를 올립니다. (PDF ${nPdf}개 · 이미지 ${jobs.length - nPdf}개)${have ? ` 이 중 ${have}개는 이미 있는 해설을 새 파일로 바꿉니다.` : ''}${unmatched.length ? ` 문항 ID와 이름이 맞지 않는 파일 ${unmatched.length}개는 건너뜁니다.` : ''}${big ? ` ${mb(PDF_MAX_BYTES)}가 넘는 PDF ${big}개는 올라가지 않습니다.` : ''}${warn ? '\n\n' + warn : ''}`, confirmText: '올리기' });
             if (!ok) return;
             const fl = await uploadBookFiles(bookId, jobs, (d, n, f) => say(`올리는 중 ${d}/${n}${f ? ` (실패 ${f})` : ''}`));
             delete BOOK_ITEMS[bookId]; delete HOSTED_ITEMS[bookId]; delete BOOK_MAPS[bookId]; clearImageCacheForBook(bookId);
-            BK_EXPL_MSG[bookId] = fl.length ? `실패 ${fl.length}개: ${failText(fl)}` : `완료 (${jobs.length}개)`;
+            BK_EXPL_MSG[bookId] = fl.length ? failSummary(fl) : `완료 (${jobs.length}개)`;
             await loadAppData();
             await render();
-            const msg = fl.length ? `해설 ${jobs.length - fl.length}개 완료, ${fl.length}개 실패 (교재 옆 안내 참고)` : `해설 ${jobs.length}개를 올렸습니다.`;
+            const msg = fl.length ? `해설 ${fl.ok}개 완료, ${fl.lost}개 실패 (교재 목록의 안내 참고)` : `해설 ${jobs.length}개를 올렸습니다.`;
             showToast(msg, !!fl.length);
           } catch (e) { say(''); showToast('해설을 올리지 못했습니다. ' + (e.message || ''), true); }
         });
@@ -4172,7 +4209,7 @@
           if (!ok) return;
           try {
             await api('DELETE', `/api/admin/books/${encodeURIComponent(id)}${hosted ? '?hosted=1' : ''}`);
-            delete BOOK_ITEMS[id]; delete BOOK_MAPS[id];
+            delete BOOK_ITEMS[id]; delete BOOK_MAPS[id]; delete BK_EXPL_MSG[id];
             if (prefs.bookId === id) { prefs.bookId = ''; savePrefs(); }
             await loadAppData();
             showToast('교재를 삭제했습니다.');

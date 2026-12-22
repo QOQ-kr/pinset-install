@@ -19,6 +19,7 @@ Cloudflare Pages + D1 위에서 동작하며, 무료 플랜으로 운영할 수 
 
 - [Node.js](https://nodejs.org) LTS 버전 (설치 시 1회)
 - [Cloudflare](https://dash.cloudflare.com) 계정 (무료)
+- (선택) Cloudflare R2: 교재 파일이 많을 때 사용(무료 10GB, 결제 수단 등록 필요). 켜지 않으면 D1(무료 500MB)에 저장합니다. 안내는 `README.html` 18절
 
 ## 설치
 
