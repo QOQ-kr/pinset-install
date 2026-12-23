@@ -387,8 +387,8 @@
     const objectUrlCache = new Map();
     const PACKS = {};
     function loadPack(f) { return PACKS[f] || (PACKS[f] = fetch(f).then(r => { if (!r.ok) throw new Error('pack'); return r.json(); })); }
-    // 서버에 저장된 문제·해설 파일 주소. 해설을 다시 올리면 ev(올린 시각)가 바뀌어 주소가 달라지므로 오프라인 저장본도 새것으로 받습니다.
-    const srvFileUrl = (bookId, type, itemId, it) => `/api/img/${encodeURIComponent(bookId)}/${type}/${encodeURIComponent(itemId)}${type === 'expl' && it && it.ev ? '?v=' + encodeURIComponent(it.ev) : ''}`;
+    // 서버에 저장된 문제·해설 파일 주소. 다시 올리면 pv·ev(문제·해설을 올린 시각)가 바뀌어 주소가 달라지므로 오프라인 저장본도 새것으로 받습니다.
+    const srvFileUrl = (bookId, type, itemId, it) => { const v = it && (type === 'expl' ? it.ev : it.pv); return `/api/img/${encodeURIComponent(bookId)}/${type}/${encodeURIComponent(itemId)}${v ? '?v=' + encodeURIComponent(v) : ''}`; };
     const isExplPdf = (it) => !!(it && it.has_expl && it.ef === 'pdf');
     async function getImageUrl(bookId, type, itemId) {
       const hb = HOSTED_BOOKS.find(b => b.id === bookId);
@@ -627,7 +627,8 @@
     let wrongStatusFilter = 'all';
     let wrongUnitFilter = '';
     let hlEnabled = false;
-    let hlHistory = [];
+    let hlHistory = [], hlHistoryKey = '';   // 되돌리기 목록은 지금 연 문항의 것만
+    const draftKey = (itemId) => `${currentUser.id}__${prefs.bookId}__${itemId}`;   // 필기·첨부가 다른 학생이나 교재와 섞이지 않게
     let activeDetailItemId = null;
     let saveTimer = null;
 
@@ -731,22 +732,24 @@
     async function doLogout() {
       try { await flushPending(); } catch (_) {}
       try { await api('POST', '/api/logout', {}, { noAuthRedirect: true }); } catch (_) {}
-      try { LS.del(stKey()); LS.del(pendKey()); } catch (_) {}
+      const left = loadJSON(pendKey(), []).length;
+      if (!left) { LS.del(stKey()); LS.del(pendKey()); }
       LS.del(ME_KEY);
       userStates.clear(); QMAP.clear(); G = null;
-      currentUser = null; BOOT_ERR = '';
+      SK_STORE.clear(); attReset(); hlHistory = [];
+      currentUser = null; BOOT_ERR = left ? 'pending' : ''; BOOT_MSG = String(left);
       navStack = []; currentRoute = '/'; history.replaceState(null, '', location.pathname);
       render();
     }
 
     /* ---- 학생 상태(형광펜/오답/메모): 서버 + 로컬 캐시 ---- */
-    let _flushing = false;
-    async function flushPending() {
-      if (_flushing || !currentUser) return;
-      _flushing = true;
+    let _flushing = null;   // 보내는 중이면 그 Promise (로그아웃이 끝까지 기다릴 수 있게)
+    function flushPending() { return _flushing || (_flushing = sendPending()); }
+    async function sendPending() {
+      await null;   // 보낼 것이 없어도 아래 finally 가 _flushing 대입보다 뒤에 실행되게
       try {
         // 보내는 도중에 새로 저장된 문항도 빠짐없이 보내도록, 매번 목록과 캐시를 다시 읽는다.
-        for (let guard = 0; guard < 5000; guard++) {
+        for (let guard = 0; currentUser && guard < 5000; guard++) {
           const pend = loadJSON(pendKey(), []);
           if (!pend.length) break;
           const k = pend[0];
@@ -757,9 +760,9 @@
             await api('PUT', '/api/state', { book_id: st.book_id, item_id: st.item_id, data: st });
             const now = loadJSON(stKey(), {})[k];
             if (!now || JSON.stringify(now) === JSON.stringify(st)) drop();   // 보내는 사이 또 바뀌었으면 남겨 두었다가 다시 보낸다
-          } catch (e) { if (e.network || e.status === 401) break; drop(); }
+          } catch (e) { if (e.status !== 400 && e.status !== 413) break; drop(); }   // 잘못된 기록만 버리고, 서버 오류·한도 초과면 남겨 두었다가 다시 보낸다
         }
-      } finally { _flushing = false; }
+      } finally { _flushing = null; }
     }
     window.addEventListener('online', () => { flushPending(); });
     async function cloudLoadStates() {
@@ -843,9 +846,9 @@
       return b;
     }
     // 오답노트 필기(풀이 메모판 / 문제 위 필기)를 그림 한 장으로 — 화면에 보이던 필기 데이터에서 다시 그려 만듭니다.
-    function skHasStrokes(itemId, kind) { const st = SK_STORE.get(itemId); return !!(st && st[kind].strokes.length); }
+    function skHasStrokes(itemId, kind) { const st = SK_STORE.get(draftKey(itemId)); return !!(st && st[kind].strokes.length); }
     async function skSnapshotBlob(itemId, kind) {
-      const st = SK_STORE.get(itemId); if (!st) return null;
+      const st = SK_STORE.get(draftKey(itemId)); if (!st) return null;
       const d = kind === 'overlay' ? st.ov : st.bd;
       if (!d.strokes.length) return null;
       const cssW = d.cssW || 600, ratio = Math.min(4, Math.max(0.3, d.ratio || 1));
@@ -874,7 +877,7 @@
     }
     async function buildReviewPng(item, probUrl, opt = {}) {
       try { await document.fonts.ready; } catch (_) {}
-      const st = SK_STORE.get(item.id) || { bd: skNewData(), ov: skNewData() };
+      const st = SK_STORE.get(draftKey(item.id)) || { bd: skNewData(), ov: skNewData() };
       const W = 1200, pad = 40, iw = W - pad * 2;
       const font = '"Pretendard","Apple SD Gothic Neo","Malgun Gothic",sans-serif';
       const pim = await loadImgEl(probUrl);
@@ -1027,7 +1030,7 @@
       if (hb) return loadHostedItems(hb);
       if (BOOK_ITEMS[bookId]) return BOOK_ITEMS[bookId];
       const rows = await api('GET', `/api/books/${encodeURIComponent(bookId)}/items`);
-      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: o.answer || '', answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
+      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: o.answer || '', answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
       return BOOK_ITEMS[bookId];
     }
     async function lookupItem(bookId, itemId) {
@@ -1387,7 +1390,7 @@
         ${q.status === 'hold' ? '<div class="mb-2 text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">현장 설명 필요 — 대면으로 설명하려고 보류해 둔 질문입니다.</div>' : ''}
         <div class="text-sm text-gray-800 bg-gray-50 border rounded-xl p-3 mb-3 whitespace-pre-line">${escapeHtml(q.memo || '(메모 없음)')}</div>
         ${fig(pu, 'prob', '문제')}${fig(eu, 'expl', isExplPdf(it) ? '해설 (PDF)' : '해설')}
-        ${eLines.length ? `<div class="mb-3 rounded-xl border border-yellow-200 bg-yellow-50 p-2.5 space-y-1" data-q-lines="1"><div class="text-[11px] font-bold text-yellow-800">학생이 칠한 해설 줄 ${eLines.length}개</div>${eLines.map(x => `<div class="text-xs text-gray-800 flex gap-1.5"><span class="shrink-0 w-2.5 h-2.5 mt-1 rounded-full ${(HL_COLORS[x.c] || HL_COLORS.y).dot}"></span><span><span class="text-gray-400">${x.page}쪽</span> ${escapeHtml(x.tx || '(글자 없음)')}</span></div>`).join('')}</div>` : ''}
+        ${eLines.length ? `<div class="mb-3 rounded-xl border border-yellow-200 bg-yellow-50 p-2.5 space-y-1" data-q-lines="1"><div class="text-[11px] font-bold text-yellow-800">학생이 칠한 해설 줄 ${eLines.length}개</div>${eLines.map(x => `<div class="text-xs text-gray-800 flex gap-1.5"><span class="shrink-0 w-2.5 h-2.5 mt-1 rounded-full ${(HL_COLORS[x.c] || HL_COLORS.y).dot}"></span><span><span class="text-gray-400">${Number(x.page) || ''}쪽</span> ${escapeHtml(x.tx || '(글자 없음)')}</span></div>`).join('')}</div>` : ''}
         ${q.nfiles ? `<div class="mb-3 space-y-2"><div class="flex flex-wrap gap-2"><button type="button" id="q-att-btn" class="px-3 py-1.5 rounded-lg bg-sky-100 text-sky-800 text-xs font-bold">학생 풀이 보기 (${q.nfiles})</button><button type="button" id="q-att-del" class="px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-bold">첨부 삭제</button></div><div id="q-att-box" class="hidden space-y-2"></div></div>` : ''}
         <div class="border-t pt-3 space-y-2">
           <div class="text-xs font-bold text-gray-700">답변 <span class="font-normal text-gray-400">(학생 화면의 해당 문항에 표시됩니다)</span></div>
@@ -1695,8 +1698,9 @@
     const SK_STORE = new Map();
     function skNewData() { return { strokes: [], undo: [], redo: [] }; }
     function skStore(itemId) {
-      if (!SK_STORE.has(itemId)) SK_STORE.set(itemId, { bd: skNewData(), ov: skNewData() });
-      return SK_STORE.get(itemId);
+      const k = draftKey(itemId);
+      if (!SK_STORE.has(k)) SK_STORE.set(k, { bd: skNewData(), ov: skNewData() });
+      return SK_STORE.get(k);
     }
     class Sketch {
       constructor(cv, opt = {}) {
@@ -2120,7 +2124,9 @@
             navigate('/');
             return;
           }
-          app.innerHTML = await renderAdmin();
+          const html = await renderAdmin();
+          if (currentRoute !== route) return;   // 기다리는 사이 다른 화면으로 옮겼으면 그리지 않는다
+          app.innerHTML = html;
           await bindAdmin();
           return;
         }
@@ -2140,6 +2146,7 @@
           await renderDetail(app, activeDetailItemId);
         } else if (route.startsWith('/questions')) {
           await refreshMyQuestions();
+          if (currentRoute !== route) return;
           app.innerHTML = renderStudentShell('questions', renderQuestions());
         } else if (route.startsWith('/grade')) {
           app.innerHTML = renderStudentShell('home', renderGrade());
@@ -2166,6 +2173,7 @@
       let note = '';
       if (BOOT_ERR === 'expired') note = '로그인이 만료되었습니다. 다시 로그인하세요.';
       else if (BOOT_ERR === 'offline') note = '인터넷에 연결되어 있지 않습니다. 이 기기에서 한 번이라도 로그인한 적이 있어야 오프라인으로 쓸 수 있습니다.';
+      else if (BOOT_ERR === 'pending') note = `서버로 보내지 못한 기록 ${BOOT_MSG}개를 이 기기에 남겨 두었습니다. 인터넷이 될 때 같은 아이디로 로그인하면 저장됩니다.`;
       else if (BOOT_ERR === 'error') note = '서버에 연결하지 못했습니다. ' + BOOT_MSG;
       return `
         <div class="max-w-[600px] w-full mx-auto min-h-screen flex flex-col justify-center px-5 py-10 bg-gray-50">
@@ -2714,6 +2722,7 @@
 
     // --- 6-4. Item Detail + Highlighter + Multi Wrong Cats ---
     async function renderDetail(app, itemId) {
+      const route = currentRoute;
       const item = currentBookItems.find(i => i.id === itemId);
       if (!item) {
         app.innerHTML = renderStudentShell('', `<div class="p-8 text-center text-sm text-gray-500">문항을 찾을 수 없습니다. <button type="button" data-nav="/search" class="text-brand-600 underline">검색으로 이동</button></div>`);
@@ -2731,6 +2740,8 @@
       const explPdf = isExplPdf(item);
       let pdfLay = null;
       if (explPdf && explUrl) { try { pdfLay = await pdfExplLayout(prefs.bookId, item.id); } catch (_) {} }
+      if (currentRoute !== route || !currentUser) return;   // 기다리는 사이 다른 화면으로 옮겼으면 그리지 않는다
+      if (hlHistoryKey !== draftKey(item.id)) { hlHistory = []; hlHistoryKey = draftKey(item.id); }
       DETAIL_PDF = pdfLay && pdfLay.lines.length ? { key: prefs.bookId + '/' + item.id, lay: pdfLay, tip: false } : null;
 
       const content = `
@@ -2815,7 +2826,7 @@
             const sent = state.q?.status === 'sent';
             const badge = qr && qr.status === 'answered' ? `<span class="text-[11px] px-2 py-0.5 rounded-full bg-sky-100 text-sky-700 font-bold">답변 도착</span>` : (sent ? `<span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">전송됨 ${formatTime(state.q.sentAt)}</span>` : '');
             const reply = qr && qr.status === 'answered' && qr.reply ? `<div class="rounded-xl bg-sky-50 border border-sky-200 p-3"><div class="text-[11px] font-bold text-sky-700 mb-1">선생님 답변 · ${formatTime(qr.replied)}</div><div class="text-sm text-gray-800 whitespace-pre-line">${escapeHtml(qr.reply)}</div></div>` : '';
-            const attKey = prefs.bookId + '__' + item.id;
+            const attKey = draftKey(item.id);
             if (ATT.key !== attKey) attReset(attKey);
             const hasBd = skHasStrokes(item.id, 'bd'), hasOv = skHasStrokes(item.id, 'ov');
             if (!hasBd) ATT.snapBd = false;
@@ -3574,15 +3585,17 @@
     let skLive = [];
     let RV_HL = false;   // 복습 화면: 형광펜 친 부분 보기 (켜면 문제·해설에 표시되고 PNG 저장에도 포함)
     async function renderReview(app, itemId, { fresh = false } = {}) {
+      const route = currentRoute;
       const item = currentBookItems.find(i => i.id === itemId);
       if (!item) { navigate('/wrong'); return; }
       const state = getStateForItem(item.id);
       if (!state.wrong) state.wrong = { cats: ['concept'], added: Date.now(), tries: [], solved: false };
-      if (fresh) SK_STORE.delete(item.id);
+      if (fresh) SK_STORE.delete(draftKey(item.id));
       skLive.forEach(s => s.destroy()); skLive = [];
       const store = skStore(item.id);
       const [probUrl, explUrl] = await Promise.all([getImageUrl(prefs.bookId, 'prob', item.id), item.has_expl ? getImageUrl(prefs.bookId, 'expl', item.id) : null]);
       const rvExplBoxes = item.has_expl ? await explBoxesFor(prefs.bookId, item.id, state.hl && state.hl.expl) : [];
+      if (currentRoute !== route || !currentUser) return;
       // 채점하기와 같은 규칙: 객관식·정수만 자동 채점하고, 분수·식·서술형은 정답을 보고 스스로 채점합니다.
       const rvKey = gradeKey(item), hasAnswer = rvKey.m !== 'self';
       const wl = getWrongLists().list; const wi = wl.findIndex(x => x.s.item_id === item.id);
@@ -4086,11 +4099,18 @@
         existing.add(username);
         payload.push({ username, name: x.name, password: x.password || randomPassword(6), memo: x.memo || '' });
       }
-      const r = await api('POST', '/api/admin/users', { users: payload });
-      const madeSet = new Set(r.made.map(m => m.username));
-      lastCreatedAccounts = payload.filter(p => madeSet.has(p.username));
-      if (r.skipped && r.skipped.length) showToast(`${r.skipped.length}명은 만들지 못했습니다: ${r.skipped.map(s => s.username + '(' + s.reason + ')').join(', ')}`, true);
-      else showToast(`${r.made.length}명의 계정을 만들었습니다.`);
+      // 무료 요금제는 요청 하나에 쓸 수 있는 CPU·DB 질의가 적어 한 명씩 보냅니다. 중간에 멈춰도 이미 만든 계정의 비밀번호는 화면에 남깁니다.
+      const made = lastCreatedAccounts = [], skipped = [];
+      let stop = '';
+      for (const [i, p] of payload.entries()) {
+        if (i && i % 5 === 0) showToast(`계정을 만드는 중… ${i}/${payload.length}`);
+        try {
+          const r = await api('POST', '/api/admin/users', { users: [p] });
+          if (r.made.length) made.push(p); else skipped.push(...r.skipped);
+        } catch (e) { stop = `${p.name}부터 ${payload.length - i}명은 만들지 못했습니다: ${e.message}`; break; }
+      }
+      const bad = [stop, skipped.length ? `${skipped.length}명은 만들지 못했습니다: ${skipped.map(s => s.username + '(' + s.reason + ')').join(', ')}` : ''].filter(Boolean).join(' / ');
+      showToast(`${made.length}명의 계정을 만들었습니다.${bad ? ' ' + bad : ''}`, !!bad);
     }
 
     async function bindAdmin() {
@@ -4108,7 +4128,9 @@
           const lines = document.getElementById('su-bulk').value.split('\n').map(l => l.trim()).filter(Boolean);
           if (!lines.length) return showToast('이름을 한 줄에 한 명씩 입력하세요.', true);
           const list = lines.map(l => { const p = l.split(/[,\t]/).map(s => s.trim()); return { name: p[0], username: p[1] || '', memo: p[2] || '' }; });
+          bg.disabled = true;
           try { await createStudents(list); render(); } catch (err) { showToast(err.message, true); }
+          bg.disabled = false;
         };
         const ac = document.getElementById('acc-close'); if (ac) ac.onclick = () => { lastCreatedAccounts = []; render(); };
         const acsv = document.getElementById('acc-csv');
@@ -4588,7 +4610,7 @@
               const res = await sendQuestion(state, memo, uploads);
               state.q = { memo, status: 'sent', sentAt: Date.now() };
               await saveStateNow(activeDetailItemId, state);
-              attReset(prefs.bookId + '__' + activeDetailItemId);
+              attReset(draftKey(activeDetailItemId));
               showToast(res.failed ? `질문은 보냈지만 첨부 ${res.failed}개는 올리지 못했습니다. 다시 보내기로 첨부를 다시 올릴 수 있어요.` : '선생님께 질문을 보냈습니다.', !!res.failed);
               render();
             } catch (err) { showToast(err.network ? '인터넷에 연결된 뒤에 보낼 수 있습니다.' : (err.message || '보내지 못했습니다.'), true); btn.disabled = false; }

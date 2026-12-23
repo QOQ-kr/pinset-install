@@ -94,6 +94,13 @@ export async function onRequest(ctx) {
   catch (e) { console.error(ctx.request.method, new URL(ctx.request.url).pathname, e); return dbError(e); }
 }
 
+// 비밀번호 시도 제한(10분에 8번). 확인하기 전에 먼저 세어야 동시에 여러 번 보내도 막힙니다. 맞으면 부른 쪽에서 기록을 지웁니다.
+async function tooMany(db, key) {
+  const now = Date.now();
+  const r = await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?1, 1, ?2) ON CONFLICT(k) DO UPDATE SET n = CASE WHEN reset > ?3 THEN n + 1 ELSE 1 END, reset = CASE WHEN reset > ?3 THEN reset ELSE ?2 END RETURNING n').bind(key, now + 600000, now).first();
+  return r.n > 8;
+}
+
 async function handle({ request, env }) {
   const url = new URL(request.url);
   const p = url.pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
@@ -111,15 +118,12 @@ async function handle({ request, env }) {
     const ip = request.headers.get('cf-connecting-ip') || '';
     const key = username + '|' + ip;
     const now = Date.now();
-    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
-    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    if (await tooMany(db, key)) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
     const u = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
     let ok = false;
     if (u && u.active) ok = await checkPw(password, u);
     else await derive(password, newSalt(), iterOf(env));
     if (!ok) {
-      const n = at && at.reset > now ? at.n + 1 : 1;
-      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
       return ERR(401, '아이디 또는 비밀번호가 틀립니다.');
     }
     await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
@@ -147,14 +151,12 @@ async function handle({ request, env }) {
   if (p[0] === 'me' && p[1] === 'password' && m === 'POST') {
     const b = await body(request);
     const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(me.id).first();
-    const key = 'pw|' + me.id, now = Date.now();
-    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
-    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    const key = 'pw|' + me.id;
+    if (await tooMany(db, key)) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
     if (!(await checkPw(String(b.old || ''), u))) {
-      const n = at && at.reset > now ? at.n + 1 : 1;
-      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
       return ERR(403, '현재 비밀번호가 틀립니다.');
     }
+    await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
     const np = String(b.new || '');
     if (np.length < 4) return ERR(400, '새 비밀번호는 4자 이상이어야 합니다.');
     const salt = newSalt();
@@ -162,7 +164,6 @@ async function handle({ request, env }) {
     await db.batch([
       db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').bind(salt, await hashPw(env, np, salt), me.id),
       db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').bind(me.id, await sha256hex(cookie(request, 'pk_session'))),
-      db.prepare('DELETE FROM attempts WHERE k = ?').bind(key),
     ]);
     return J({ ok: true });
   }
@@ -176,19 +177,16 @@ async function handle({ request, env }) {
     if (nu === 'admin') return ERR(400, '사용할 수 없는 아이디입니다.');
     const u = await db.prepare('SELECT * FROM users WHERE id = ?').bind(me.id).first();
     if (nu === u.username) return ERR(400, '지금 쓰는 아이디와 같습니다.');
-    const key = 'un|' + me.id, now = Date.now();
-    const at = await db.prepare('SELECT n, reset FROM attempts WHERE k = ?').bind(key).first();
-    if (at && at.reset > now && at.n >= 8) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
+    const key = 'un|' + me.id;
+    if (await tooMany(db, key)) return ERR(429, '시도가 너무 많습니다. 10분 뒤에 다시 하세요.');
     if (!(await checkPw(String(b.password || ''), u))) {
-      const n = at && at.reset > now ? at.n + 1 : 1;
-      await db.prepare('INSERT INTO attempts (k, n, reset) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET n = excluded.n, reset = excluded.reset').bind(key, n, at && at.reset > now ? at.reset : now + 600000).run();
       return ERR(403, '현재 비밀번호가 틀립니다.');
     }
+    await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
     const dup = await db.prepare('SELECT id FROM users WHERE username = ?').bind(nu).first();
     if (dup) return ERR(409, '이미 사용 중인 아이디입니다.');
     try { await db.prepare('UPDATE users SET username = ? WHERE id = ?').bind(nu, me.id).run(); }
     catch (_) { return ERR(409, '이미 사용 중인 아이디입니다.'); }
-    await db.prepare('DELETE FROM attempts WHERE k = ?').bind(key).run();
     return J({ ok: true, user: { id: me.id, username: nu, name: me.name, role: me.role } });
   }
 
@@ -400,7 +398,10 @@ async function handle({ request, env }) {
         try {
           await db.prepare("INSERT INTO users (username, name, role, salt, hash, active, memo, created) VALUES (?, ?, 'student', ?, ?, 1, ?, ?)").bind(username, name, salt, await hashPw(env, password, salt), clip(x.memo, 200), Date.now()).run();
           made.push({ username, name });
-        } catch (_) { skipped.push({ username, reason: '이미 있는 아이디' }); }
+        } catch (e) {
+          if (!/UNIQUE/i.test(String(e && e.message))) throw e;
+          skipped.push({ username, reason: '이미 있는 아이디' });
+        }
       }
       return J({ made, skipped });
     }
@@ -486,7 +487,7 @@ async function handle({ request, env }) {
       if (pdf && (kind !== 'expl' || !isPdf(buf))) return ERR(400, kind !== 'expl' ? 'PDF는 해설에만 올릴 수 있습니다.' : 'PDF 파일이 아닙니다.');
       const type = pdf ? 'application/pdf' : (IMG_TYPES.includes(ct) ? ct : 'image/jpeg');
       const fmt = pdf ? 'pdf' : 'img';
-      const ver = Date.now();   // 같은 문항 해설을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
+      const ver = Date.now();   // 같은 문항 파일을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
       const bk = await db.prepare('SELECT id FROM books WHERE id = ?').bind(bookId).first();
       if (!bk && kind === 'expl' && !okJsonKey(itemId)) return ERR(400, '문항 ID에 쓸 수 없는 글자가 있습니다.');
       const oq = await db.prepare("SELECT (SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?) AS bytes, (SELECT v FROM settings WHERE k = 'r2_bytes') AS used").bind(bookId, kind, itemId).all();
@@ -516,7 +517,7 @@ async function handle({ request, env }) {
         // 업로드 교재: 문항 정보에 "해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지 해설과 PDF 해설이 섞여도 됨)
         st.push(kind === 'expl'
           ? db.prepare("UPDATE book_items SET data = json_set(data, '$.he', 1, '$.ef', ?, '$.ev', ?) WHERE book_id = ? AND item_id = ?").bind(fmt, ver, bookId, itemId)
-          : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1) WHERE book_id = ? AND item_id = ?").bind(bookId, itemId));
+          : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1, '$.pv', ?) WHERE book_id = ? AND item_id = ?").bind(ver, bookId, itemId));
       } else if (kind === 'expl') {
         st.push(db.prepare("INSERT INTO settings (k, v) VALUES (?, json_object(?, json_object('f', ?, 'v', ?))) ON CONFLICT(k) DO UPDATE SET v = json_set(v, ?, json_object('f', ?, 'v', ?))").bind('xov:' + bookId, itemId, fmt, ver, '$."' + itemId + '"', fmt, ver));
       }
