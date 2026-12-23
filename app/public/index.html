@@ -596,7 +596,8 @@
     const PREFS_KEY = 'pinset_prefs_v2';
     const SESSION_KEY = 'pinset_session_v2';
 
-    const LS = { get(k){ try { return localStorage.getItem(k); } catch(_) { return null; } }, set(k,v){ try { localStorage.setItem(k,v); } catch(_) {} }, del(k){ try { localStorage.removeItem(k); } catch(_) {} } };
+    // 기기 저장 공간이 가득 차면 mem 에 들고 있다가(앱을 닫으면 사라짐) 다음에 다시 저장한다. set 은 기기에 저장됐는지를 돌려준다.
+    const LS = { mem: new Map(), get(k){ if (LS.mem.has(k)) return LS.mem.get(k); try { return localStorage.getItem(k); } catch(_) { return null; } }, set(k,v){ try { localStorage.setItem(k,v); LS.mem.delete(k); return true; } catch(_) { LS.mem.set(k,v); return false; } }, del(k){ LS.mem.delete(k); try { localStorage.removeItem(k); } catch(_) {} } };
     let prefs = {}; try { prefs = JSON.parse(LS.get(PREFS_KEY) || '{}'); } catch(_) { prefs = {}; }
     prefs = {
       bookId: prefs.bookId || '',
@@ -732,12 +733,12 @@
     async function doLogout() {
       try { await flushPending(); } catch (_) {}
       try { await api('POST', '/api/logout', {}, { noAuthRedirect: true }); } catch (_) {}
-      const left = loadJSON(pendKey(), []).length;
+      const left = loadJSON(pendKey(), []).length, risky = LS.mem.has(stKey()) || LS.mem.has(pendKey());
       if (!left) { LS.del(stKey()); LS.del(pendKey()); }
       LS.del(ME_KEY);
       userStates.clear(); QMAP.clear(); G = null;
       SK_STORE.clear(); attReset(); hlHistory = [];
-      currentUser = null; BOOT_ERR = left ? 'pending' : ''; BOOT_MSG = String(left);
+      currentUser = null; BOOT_ERR = left ? (risky ? 'full' : 'pending') : ''; BOOT_MSG = String(left);
       navStack = []; currentRoute = '/'; history.replaceState(null, '', location.pathname);
       render();
     }
@@ -757,36 +758,62 @@
           const drop = () => LS.set(pendKey(), JSON.stringify(loadJSON(pendKey(), []).filter(x => x !== k)));
           if (!st) { drop(); continue; }
           try {
-            await api('PUT', '/api/state', { book_id: st.book_id, item_id: st.item_id, data: st });
-            const now = loadJSON(stKey(), {})[k];
-            if (!now || JSON.stringify(now) === JSON.stringify(st)) drop();   // 보내는 사이 또 바뀌었으면 남겨 두었다가 다시 보낸다
+            const r = await api('PUT', '/api/state', { book_id: st.book_id, item_id: st.item_id, data: st });
+            const all = loadJSON(stKey(), {}), now = all[k];
+            if (now && JSON.stringify(now) !== JSON.stringify(st)) continue;   // 보내는 사이 또 바뀌었으면 남겨 두었다가 다시 보낸다
+            if (r.stale) { all[k] = r.stale; LS.set(stKey(), JSON.stringify(all)); adoptState(st.book_id, st.item_id, r.stale); showToast('다른 기기에서 나중에 고친 기록으로 바꿨습니다.'); }
+            drop();
           } catch (e) { if (e.status !== 400 && e.status !== 413) break; drop(); }   // 잘못된 기록만 버리고, 서버 오류·한도 초과면 남겨 두었다가 다시 보낸다
         }
       } finally { _flushing = null; }
     }
-    window.addEventListener('online', () => { flushPending(); });
+    window.addEventListener('online', () => { flushPending(); refreshStates(); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStates(); });
+    let _saves = 0, _loadedAt = 0;
+    // 고친 시각. 불러온 기록보다 항상 커야 시계가 늦은 기기에서 고친 것도 저장된다.
+    function touchState(st) { _saves++; st.updated = Math.max(Date.now(), (st.updated || 0) + 1); }
+    // 서버에서 받은 기록으로 바꾸고, 지금 보고 있는 문항이면 다시 그린다
+    function adoptState(bookId, itemId, data) {
+      if (bookId !== prefs.bookId) return;
+      const flat = (s) => JSON.stringify({ ...s, updated: 0 }), old = userStates.get(itemId);
+      userStates.set(itemId, data); keepStar(data);
+      if ((!old || flat(old) !== flat(data)) && ['/p/', '/review/'].some(p => currentRoute === p + encodeURIComponent(itemId))) { hlHistory = []; render(); }
+    }
+    // 켜 둔 앱으로 돌아오면 다른 기기에서 고친 기록을 먼저 받는다.
+    // shortcut: 두 기기에서 같은 문항을 동시에 열어 두고 고치면 나중 것만 남는다. 자주 겹치면 형광펜·오답을 따로 합치는 방식으로 바꾼다.
+    async function refreshStates() {
+      if (!currentUser || Date.now() - _loadedAt < 60000) return;
+      _loadedAt = Date.now();
+      await new Promise(r => setTimeout(r, 500));   // 0.3초 뒤 저장(scheduleSaveState)이 먼저 끝나게
+      if (!currentUser) return;
+      const n = _saves, uid = currentUser.id, list = await cloudLoadStates();
+      if (_saves === n && currentUser && currentUser.id === uid) list.forEach(st => adoptState(st.book_id, st.item_id, st));
+    }
     async function cloudLoadStates() {
-      const cache = loadJSON(stKey(), {});
-      const pend = new Set(loadJSON(pendKey(), []));
+      const n = _saves, key = stKey(), before = loadJSON(pendKey(), []);
       try {
         const r = await api('GET', '/api/state');
+        if (stKey() !== key) return [];
+        const cache = loadJSON(key, {});
+        if (_saves !== n) return Object.values(cache);   // 받는 사이 새로 고친 기록이 있으면 옛 목록으로 덮지 않는다
+        const pend = new Set([...before, ...loadJSON(pendKey(), [])]);
         const merged = {};
         r.states.forEach(x => { merged[x.book_id + '__' + x.item_id] = x.data; });
-        pend.forEach(k => { if (cache[k]) merged[k] = cache[k]; });
-        LS.set(stKey(), JSON.stringify(merged));
+        pend.forEach(k => { if (cache[k] && !(merged[k] && merged[k].updated > cache[k].updated)) merged[k] = cache[k]; });
+        LS.set(key, JSON.stringify(merged)); _loadedAt = Date.now();
         flushPending();
         return Object.values(merged);
-      } catch (_) { return Object.values(cache); }
+      } catch (_) { return Object.values(loadJSON(key, {})); }
     }
     async function cloudPutState(st) {
       const k = st.book_id + '__' + st.item_id;
       const cache = loadJSON(stKey(), {});
       cache[k] = clean(st);
-      LS.set(stKey(), JSON.stringify(cache));
+      const kept = LS.set(stKey(), JSON.stringify(cache));
       const pend = new Set(loadJSON(pendKey(), []));
       pend.add(k);
-      LS.set(pendKey(), JSON.stringify([...pend]));
-      flushPending();
+      const listed = LS.set(pendKey(), JSON.stringify([...pend]));
+      flushPending().then(() => { if (!(kept && listed) && currentUser && loadJSON(pendKey(), []).length) showToast('저장 공간 부족: 연결될 때까지 앱을 닫지 마세요', true); });
     }
 
     /* ---- 내 질문 ---- */
@@ -1494,7 +1521,7 @@
     }
 
     function scheduleSaveState(itemId, stateObj) {
-      stateObj.updated = Date.now();
+      touchState(stateObj);
       userStates.set(itemId, stateObj);
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = setTimeout(async () => {
@@ -1505,7 +1532,7 @@
 
     async function saveStateNow(itemId, stateObj) {
       if (saveTimer) clearTimeout(saveTimer);
-      stateObj.updated = Date.now();
+      touchState(stateObj);
       userStates.set(itemId, stateObj);
       try { await cloudPutState(stateObj); }
       catch (_) { showToast('저장하지 못했습니다.', true); }
@@ -2174,6 +2201,7 @@
       if (BOOT_ERR === 'expired') note = '로그인이 만료되었습니다. 다시 로그인하세요.';
       else if (BOOT_ERR === 'offline') note = '인터넷에 연결되어 있지 않습니다. 이 기기에서 한 번이라도 로그인한 적이 있어야 오프라인으로 쓸 수 있습니다.';
       else if (BOOT_ERR === 'pending') note = `서버로 보내지 못한 기록 ${BOOT_MSG}개를 이 기기에 남겨 두었습니다. 인터넷이 될 때 같은 아이디로 로그인하면 저장됩니다.`;
+      else if (BOOT_ERR === 'full') note = `기기 저장 공간이 부족해 서버로 보내지 못한 기록 ${BOOT_MSG}개가 앱을 닫으면 사라집니다. 앱을 닫지 말고 인터넷에 연결한 뒤 같은 아이디로 로그인하세요.`;
       else if (BOOT_ERR === 'error') note = '서버에 연결하지 못했습니다. ' + BOOT_MSG;
       return `
         <div class="max-w-[600px] w-full mx-auto min-h-screen flex flex-col justify-center px-5 py-10 bg-gray-50">
@@ -3190,7 +3218,7 @@
             gQSet(gQueue().filter(x => x.local !== e.local)); n++;
             if (G && G.rec && G.rec.local === e.local) { G.rec.id = r.id; G.rec.local = null; }
           } catch (err) {
-            if (err.network || err.status === 401 || err.status >= 500) break;
+            if (err.network || err.status === 401 || err.status === 429 || err.status >= 500) break;
             gQSet(gQueue().filter(x => x.local !== e.local));   // 서버가 거절한 잘못된 기록은 버린다
           }
         }
@@ -3394,15 +3422,15 @@
       catch (e) {
         if (!e.network) { if (btn) { btn.disabled = false; btn.textContent = '채점하기'; } showToast(e.message || '채점 기록을 저장하지 못했습니다.', true); return; }
         const local = 'L' + Date.now() + Math.random().toString(36).slice(2, 6);   // 오프라인: 기기에 보관했다가 연결되면 자동 저장
-        gQSet([...gQueue(), { local, book_id: G.bookId, title: bookTitleOf(G.bookId), range: G.rangeText, taken: Date.now(), items }]);
-        res = { id: null, local };
+        const kept = gQSet([...gQueue(), { local, book_id: G.bookId, title: bookTitleOf(G.bookId), range: G.rangeText, taken: Date.now(), items }]);
+        res = { id: null, local, full: !kept };
       }
       const rec = { id: res.id, local: res.local || null, book_id: G.bookId, title: bookTitleOf(G.bookId), taken: Date.now(), items };
       LS.del(gDraftKey());
       const r = await applyGradeNotes(G.bookId, items.filter(i => i.a));
       G = { phase: 'result', rec, units: G.units, from: G.from, to: G.to };
       const w = items.filter(i => i.r === 'x').length;
-      showToast(rec.local ? '인터넷이 연결되지 않아 이 기기에 저장했습니다. 연결되면 자동으로 기록됩니다.' : (w ? `채점 완료. 틀린 ${w}문항을 오답노트에 담았습니다.` : '채점 완료. 틀린 문항이 없습니다.'));
+      showToast(res.full ? '저장 공간 부족: 연결될 때까지 앱을 닫지 마세요' : rec.local ? '인터넷이 연결되지 않아 이 기기에 저장했습니다. 연결되면 자동으로 기록됩니다.' : (w ? `채점 완료. 틀린 ${w}문항을 오답노트에 담았습니다.` : '채점 완료. 틀린 문항이 없습니다.'));
       gradeRerender();
     }
     function bindGrade() {

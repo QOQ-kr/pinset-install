@@ -228,10 +228,14 @@ async function handle({ request, env }) {
   if (p[0] === 'state' && m === 'PUT') {
     const b = await body(request);
     if (!okId(b.book_id) || !okItem(b.item_id) || typeof b.data !== 'object' || !b.data) return ERR(400, '잘못된 요청입니다.');
+    const now = Date.now(), at = b.data.updated = Math.min(Number(b.data.updated) || now, now);   // 시계가 앞선 기기의 기록이 계속 이기지 않게 서버 시각까지만
     const s = JSON.stringify(b.data);
     if (s.length > 200000) return ERR(413, '데이터가 너무 큽니다.');
-    await db.prepare('INSERT INTO states (user_id, book_id, item_id, data, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id, item_id) DO UPDATE SET data = excluded.data, updated = excluded.updated').bind(me.id, b.book_id, b.item_id, s, Date.now()).run();
-    return J({ ok: true });
+    const saved = await db.prepare('INSERT INTO states (user_id, book_id, item_id, data, updated) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, book_id, item_id) DO UPDATE SET data = excluded.data, updated = excluded.updated WHERE COALESCE(json_extract(states.data, \'$.updated\'), 0) <= ? RETURNING 1 AS ok').bind(me.id, b.book_id, b.item_id, s, now, at).first();
+    if (saved) return J({ ok: true });
+    // 다른 기기에서 더 나중에 고친 기록이 있으면 덮어쓰지 않고 그 기록을 돌려준다
+    const cur = await db.prepare('SELECT data FROM states WHERE user_id = ? AND book_id = ? AND item_id = ?').bind(me.id, b.book_id, b.item_id).first();
+    return J({ ok: true, stale: cur ? JSON.parse(cur.data) : null });
   }
 
   // ---- 채점 기록 (own)
