@@ -1024,7 +1024,7 @@
       if (!res.ok) throw new Error('book');
       const rows = await res.json();
       HOSTED_ITEMS[b.id] = rows.map((r, i) => {
-        const ans = r.ans || '';
+        const ans = String(r.ans ?? '');
         return { key: `${b.id}::${r.id}`, book_id: b.id, id: r.id, unit: r.s, kind: r.kind || (String(r.id).startsWith('M-') ? '모의고사' : '본문'), no: r.no, label: r.id, answer: ans, answer_raw: r.raw || '', is_choice: /^[①-⑤]$/.test(ans), source: r.src, points: r.pts, has_prob: !!r.pi, has_expl: !!r.ei, pn: r.pn, en: r.en, ord: i + 1, pk: r.pi ? b.dir + '/' + r.pi : '', ek: r.ei ? b.dir + '/' + r.ei : '' };
       });
       applyExplOverrides(b.id, HOSTED_ITEMS[b.id]);
@@ -1057,7 +1057,7 @@
       if (hb) return loadHostedItems(hb);
       if (BOOK_ITEMS[bookId]) return BOOK_ITEMS[bookId];
       const rows = await api('GET', `/api/books/${encodeURIComponent(bookId)}/items`);
-      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: o.answer || '', answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
+      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: String(o.answer ?? ''), answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
       return BOOK_ITEMS[bookId];
     }
     async function lookupItem(bookId, itemId) {
@@ -3137,13 +3137,18 @@
     function ansText(s) {
       const M = { pm: '±', leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', times: '×', cdot: '·', cdots: '⋯', pi: 'π', theta: 'θ', alpha: 'α', beta: 'β', angle: '∠', mid: '|', sum: 'Σ', infty: '∞' };
       let t = String(s == null ? '' : s).replace(/\$/g, '').replace(/\\displaystyle|\\left|\\right/g, '').replace(/\\begin\{[a-z]+\}|\\end\{[a-z]+\}/g, '').replace(/\\\\/g, ', ').replace(/&/g, ' ')
-        .replace(/\^\\circ|\^\{\\circ\}/g, '°').replace(/\\([a-zA-Z]+)/g, (m, n) => M[n] || (/^(sin|cos|tan|log)$/.test(n) ? n + ' ' : m));
+        .replace(/\^\\circ|\^\{\\circ\}/g, '°')
+        .replace(/\\log\s*_\s*(\d+(?=\s)|\w)\s*/g, '\\log_{$1}')   // \log_23 은 밑 2, 진수 3
+        .replace(/\\([a-zA-Z]+)(\s*[\^_])?/g, (m, n, c) => M[n] ? M[n] + (c || '') : /^(sin|cos|tan|log|ln)$/.test(n) ? n + (c ? c.trim() : ' ') : m);
       const wrap = (x) => (/^([\w.]|√?\d+|\d*[πθ]|\d*√\d+)$/.test(x.trim()) ? x.trim() : '(' + x.trim() + ')'), sup = (x) => (x.trim().length === 1 ? x.trim() : '(' + x.trim() + ')');
       for (let i = 0; i < 6; i++) {
         const b = t;
         t = t.replace(/\\sqrt\s*\{([^{}]*)\}/g, (_, x) => '√' + wrap(x)).replace(/\\sqrt\s*(\d)/g, '√$1')
-          .replace(/\\d?frac\s*(\{[^{}]*\}|\d)\s*(\{[^{}]*\}|\d)/g, (_, x, y) => { const u = (v) => wrap(v.replace(/^\{|\}$/g, '')); return u(x) + '/' + u(y) + ' '; })
-          .replace(/([\^_])\{([^{}\\]*)\}/g, (_, c, x) => c + sup(x));
+          .replace(/\\[dtc]?frac\s*(\{[^{}]*\}|\d)\s*(\{[^{}]*\}|\d)/g, (_, x, y, at, all) => {
+            const u = (v) => wrap(v.replace(/^\{|\}$/g, '')), v = u(x) + '/' + u(y), p = all[at - 1] || '';
+            return /[\^_]/.test(p) ? '(' + v + ')' : (/[\w)}πθ]/.test(p) ? ' ' : '') + v + ' ';   // 3½ 이 31/2 로 붙지 않게
+          })
+          .replace(/([\^_])\{([^{}\\]*)\}(?=([\w√πθ])?)/g, (_, c, x, next) => c + sup(x) + (next ? ' ' : ''));
         if (t === b) break;
       }
       return t.replace(/\\([a-zA-Z]+)/g, '$1').replace(/\\([{}])/g, '$1').replace(/\\[,;! ]/g, ' ').replace(/\s+/g, ' ').replace(/ ([,)}])/g, '$1').replace(/\(-\s+/g, '(-').trim();
@@ -3989,17 +3994,25 @@
       const b = await f.arrayBuffer();
       try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (_) { return new TextDecoder('euc-kr').decode(b); }
     }
-    // 정답 파일(jsonl·json 배열·csv) → [{ id, answer, is_choice? }]. 같은 문항이 두 번 나오면 뒤의 것을 씁니다.
-    function parseAnswers(text, csv) {
+    // 교재 등록과 정답 올리기가 같은 규칙으로 읽습니다: 문항 목록 파일(jsonl·json 배열·csv) → 줄 목록
+    function parseRows(text, csv) {
       const t = text.replace(/^\uFEFF/, '').trim();
-      const src = csv || !/^[\[{]/.test(t) ? parseCSV(t) : t[0] === '[' ? JSON.parse(t) : t.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => { try { return JSON.parse(l); } catch (_) { throw new Error(`${i + 1}번째 줄을 읽지 못했습니다.`); } });
+      return csv || !/^[\[{]/.test(t) ? parseCSV(t) : t[0] === '[' ? JSON.parse(t) : t.split('\n').map(l => l.trim()).filter(Boolean).map((l, i) => { try { return JSON.parse(l); } catch (_) { throw new Error(`${i + 1}번째 줄을 읽지 못했습니다.`); } });
+    }
+    const rowId = (o) => String(o.id || o.code || o['문항'] || '').trim();
+    const rowAnswer = (o) => String(o.answer ?? o['정답'] ?? '').trim();   // 정답 0 도 정답
+    const rowChoice = (o) => /^(1|true)$/i.test(String(o.is_choice ?? '').trim());   // 엑셀은 TRUE 로 저장
+    // 엑셀이 1/3 은 날짜로, 1:2 는 시각(1:02)으로 바꾼 정답
+    const excelBroken = (answer) => /^\d+:0\d(:\d\d)?$|^\d{1,2}월 ?\d{1,2}일$|^\d{1,2}-[A-Z][a-z]{2}$|^[A-Z][a-z]{2}-\d{2}$|^\d{4}-\d{2}-\d{2}$/.test(answer);
+    // 정답 파일 → [{ id, answer, is_choice? }]. 같은 문항이 두 번 나오면 뒤의 것을 씁니다.
+    function parseAnswers(text, csv) {
       const out = new Map(), dates = [];
-      for (const o of src) {
-        const id = String(o.id || o.code || o['문항'] || '').trim(), answer = String(o.answer != null ? o.answer : o['정답'] != null ? o['정답'] : '').trim();
+      for (const o of parseRows(text, csv)) {
+        const id = rowId(o), answer = rowAnswer(o);
         if (!id || !answer) continue;
-        if (/^\d{1,2}월 ?\d{1,2}일$|^\d{1,2}-[A-Z][a-z]{2}$|^[A-Z][a-z]{2}-\d{2}$|^\d{4}-\d{2}-\d{2}$/.test(answer)) dates.push(`${id} ${answer}`);
-        const r = { id, answer }, c = o.is_choice;
-        if (c !== undefined && c !== null && c !== '') r.is_choice = c === true || c === 1 || c === '1' || c === 'true';
+        if (excelBroken(answer)) dates.push(`${id} ${answer}`);
+        const r = { id, answer };
+        if (String(o.is_choice ?? '').trim()) r.is_choice = rowChoice(o);
         out.set(id, r);
       }
       return { rows: [...out.values()], dates };
@@ -4237,18 +4250,17 @@
           let created = false;
           try {
             prog.textContent = '문항 목록 읽는 중…';
-            const text = await listFile.text();
-            let rows = [];
-            if (/\.csv$/i.test(listFile.name)) rows = parseCSV(text);
-            else rows = text.split('\n').map(l => l.trim()).filter(Boolean).map(l => JSON.parse(l));
+            const rows = parseRows(await readTextFile(listFile), /\.csv$/i.test(listFile.name));
+            const broken = rows.find(o => excelBroken(rowAnswer(o)));
+            if (broken) throw new Error(`엑셀이 날짜나 시각으로 바꾼 정답이 있어 등록하지 않았습니다 (예: ${rowId(broken)} ${rowAnswer(broken)}). 엑셀로 저장하지 않은 원래 파일을 올려 주세요.`);
             const unitMap = new Map();
             const items = rows.map((o, idx) => {
-              const id = String(o.id || o.code || `Q${idx + 1}`);
+              const id = rowId(o) || `Q${idx + 1}`;
               const unit = String(o.section || o.unit || 'A');
               unitMap.set(unit, o.chapter || o.unit_name || unit);
               const kind = o.kind === 'main' ? '본문' : o.kind === 'mock' ? '모의고사' : (o.kind || '');
-              const answer = o.answer ? String(o.answer) : '';
-              return { id, ord: idx + 1, unit, kind, no: Number(o.no || o.number || idx + 1), source: o.source || '', points: o.points || '', answer, answer_raw: o.answer_raw || '', is_choice: /^[①-⑤]$/.test(answer) || o.is_choice === true || o.is_choice === 'true' || o.is_choice === '1', pn: String(o.problem_norm || o.pn || '').slice(0, 2500), en: String(o.expl_norm || o.en || '').slice(0, 2500), hp: 0, he: 0 };
+              const answer = rowAnswer(o);
+              return { id, ord: idx + 1, unit, kind, no: Number(o.no || o.number || idx + 1), source: o.source || '', points: o.points || '', answer, answer_raw: o.answer_raw || '', is_choice: /^[①-⑤]$/.test(answer) || rowChoice(o), pn: String(o.problem_norm || o.pn || '').slice(0, 2500), en: String(o.expl_norm || o.en || '').slice(0, 2500), hp: 0, he: 0 };
             });
             const jobs = [], selfN = items.filter(i => gradeKey(i).m === 'self').length;
             let unmatchedN = 0, pdfN = 0;
@@ -4322,7 +4334,7 @@
             const map = new Map((await getBookItems(bookId)).map(i => [String(i.id), i]));
             const hit = got.rows.filter(r => map.has(r.id)), miss = got.rows.length - hit.length;
             say('');
-            if (got.dates.length) { say(`엑셀이 분수를 날짜로 바꾼 정답이 있어 올리지 않았습니다 (예: ${got.dates[0]}). 엑셀로 저장하지 않은 원래 파일을 올려 주세요.`); showToast('날짜로 바뀐 정답이 있습니다.', true); return; }
+            if (got.dates.length) { say(`엑셀이 날짜나 시각으로 바꾼 정답이 있어 올리지 않았습니다 (예: ${got.dates[0]}). 엑셀로 저장하지 않은 원래 파일을 올려 주세요.`); showToast('날짜로 바뀐 정답이 있습니다.', true); return; }
             if (!hit.length) { say(got.rows.length ? `이 교재와 문항 ID가 맞는 정답이 없습니다 (예: ${got.rows[0].id}). 교재를 잘못 고르지 않았는지 확인하세요.` : '정답이 든 줄이 없습니다. id 와 answer 항목이 있는지 확인하세요.'); showToast('올릴 정답이 없습니다.', true); return; }
             const next = hit.map(r => {
               const it = map.get(r.id), c = /^[①-⑤]$/.test(r.answer) ? true : r.is_choice !== undefined ? r.is_choice : /^[1-5]$/.test(r.answer) ? it.is_choice : false;
