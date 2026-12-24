@@ -1,4 +1,4 @@
-const CORE = 'pinset-core-v23';
+const CORE = 'pinset-core-v24';
 const DATA = 'pinset-data-v1'; // 문항 데이터·이미지 묶음 (버전을 올려도 지우지 않음)
 // 앱 화면은 './' 하나로만 저장합니다. index.html 은 서버가 './' 로 돌려보내는데, 그렇게 이동된 응답은 브라우저가 화면으로 열어 주지 않습니다.
 const PRE = ['./', 'books.json', 'tailwind.css', 'fonts.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
@@ -21,31 +21,28 @@ self.addEventListener('activate', (e) => {
 const isPack = (u) => /\/(?:books\/[^/]+\/)?[pe]\d+\.json$/.test(u.pathname);
 const isBookData = (u) => /\/(?:books\/[^/]+\/)?data\.json$/.test(u.pathname);
 
-async function networkFirst(req, cacheName) {
-  const cache = await caches.open(cacheName);
-  try {
-    const res = await fetch(req);
-    if (res && res.ok) cache.put(req, res.clone());
+// 와이파이는 잡혔는데 인터넷이 안 되면 요청이 실패하지 않고 멈춰 있습니다. 저장본이 있으면 3초만 기다리고,
+// 한 번 늦으면 30초 동안은 저장본을 바로 보여 줍니다. 서버 오류(5xx)·사용량 초과(429)일 때도 저장본을 씁니다.
+const WAIT = 3000;
+let slowUntil = 0;
+async function freshOr(e, req, cache, key, opts, canSave) {
+  const net = fetch(req).then(res => {
+    slowUntil = 0;
+    if (res.ok && canSave(res)) cache.put(key, res.clone()).catch(() => {});
     return res;
-  } catch (err) {
-    const hit = await cache.match(req, { ignoreSearch: true });
-    if (hit) return hit;
-    throw err;
-  }
+  });
+  const failed = net.catch(() => null);
+  const hit = await cache.match(key, opts);
+  if (!hit) return net;
+  e.waitUntil(failed);   // 늦게라도 도착하면 다음에 쓸 저장본을 새것으로
+  const late = new Promise(r => setTimeout(r, Date.now() < slowUntil ? 0 : WAIT, 'late'));
+  const res = await Promise.race([failed, late]);
+  if (res === 'late') { slowUntil = Date.now() + 30000; return hit; }
+  return res && res.status < 500 && res.status !== 429 ? res : hit;
 }
+const networkFirst = async (e, req, cacheName) => freshOr(e, req, await caches.open(cacheName), req, { ignoreSearch: true }, () => true);
 // 화면 열기: 온라인이면 서버에서, 끊겼으면 어떤 주소(/index.html 등)로 열어도 저장해 둔 앱 화면을 돌려줍니다.
-async function openPage(req, url) {
-  const cache = await caches.open(CORE);
-  try {
-    const res = await fetch(req);
-    if (res.ok && !res.redirected && url.pathname === new URL('./', self.registration.scope).pathname) cache.put('./', res.clone());
-    return res;
-  } catch (err) {
-    const hit = await cache.match('./');
-    if (hit) return hit;
-    throw err;
-  }
-}
+const openPage = async (e, req, url) => freshOr(e, req, await caches.open(CORE), './', {}, (res) => !res.redirected && url.pathname === new URL('./', self.registration.scope).pathname);
 async function cacheFirst(req, cacheName) {
   const cache = await caches.open(cacheName);
   const hit = await cache.match(req);
@@ -64,14 +61,14 @@ self.addEventListener('fetch', (e) => {
   if (url.pathname.startsWith('/api/')) {
     // 개인 데이터(로그인 정보·상태·질문)는 캐시하지 않고, 교재 목록·문항·이미지만 오프라인용으로 보관
     if (/^\/api\/img\//.test(url.pathname)) { e.respondWith(cacheFirst(req, DATA)); return; }
-    if (/^\/api\/books(\/[^/]+\/items)?$/.test(url.pathname)) { e.respondWith(networkFirst(req, DATA)); return; }
+    if (/^\/api\/books(\/[^/]+\/items)?$/.test(url.pathname)) { e.respondWith(networkFirst(e, req, DATA)); return; }
     return;
   }
   if (isPack(url)) { e.respondWith(cacheFirst(req, DATA)); return; }
-  if (isBookData(url)) { e.respondWith(networkFirst(req, DATA)); return; }
+  if (isBookData(url)) { e.respondWith(networkFirst(e, req, DATA)); return; }
   if (req.mode === 'navigate') {
-    e.respondWith(openPage(req, url));
+    e.respondWith(openPage(e, req, url));
     return;
   }
-  e.respondWith(networkFirst(req, CORE));
+  e.respondWith(networkFirst(e, req, CORE));
 });

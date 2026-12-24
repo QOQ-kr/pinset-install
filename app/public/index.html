@@ -683,11 +683,16 @@
         if (body instanceof Blob || body instanceof ArrayBuffer) { init.body = body; if (opts.type) init.headers['content-type'] = opts.type; }
         else { init.body = JSON.stringify(body); init.headers['content-type'] = 'application/json'; }
       }
-      let res;
-      try { res = await fetch(path, init); }
-      catch (_) { const er = new ApiError(0, '인터넷 연결을 확인하세요.'); er.network = true; throw er; }
-      let data = null;
-      try { data = await res.json(); } catch (_) {}
+      // 인터넷이 안 되는 와이파이에서는 응답이 끝없이 오지 않으므로 시간을 정해 끊는다. 파일 올리기와 관리자 저장은 오래 걸릴 수 있어 그대로 둔다.
+      const ms = opts.wait || (method === 'GET' || !(body instanceof Blob || path.startsWith('/api/admin/')) ? 60000 : 0);
+      const ac = new AbortController(), timer = ms ? setTimeout(() => ac.abort(), ms) : 0;
+      init.signal = ac.signal;
+      let res, data = null;
+      try {
+        res = await fetch(path, init);
+        try { data = await res.json(); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }   // 받다가 끊긴 것은 빈 응답이 아니라 연결 오류
+      } catch (_) { const er = new ApiError(0, '인터넷 연결을 확인하세요.'); er.network = true; throw er; }
+      finally { clearTimeout(timer); }
       if (!res.ok) {
         if (res.status === 401 && !opts.noAuthRedirect) expireSession();
         throw new ApiError(res.status, (data && data.error) || ('오류 ' + res.status), data && data.code);
@@ -706,16 +711,15 @@
     async function bootCloud() {
       currentUser = null; BOOT_ERR = ''; BOOT_MSG = ''; OFFLINE = false;
       try {
+        const c = loadJSON(ME_KEY, null), saved = !!(c && c.id);   // 이 기기에 로그인한 적이 있으면 오래 기다리지 않고 저장된 화면으로 연다
         try {
-          const r = await api('GET', '/api/me', undefined, { noAuthRedirect: true });
+          const r = await api('GET', '/api/me', undefined, { noAuthRedirect: true, wait: saved ? 4000 : 20000 });
           currentUser = { ...r.user, login: r.user.username };
           LS.set(ME_KEY, JSON.stringify(r.user));
         } catch (e) {
-          if (e.network) {
-            const c = loadJSON(ME_KEY, null);
-            if (c && c.id) { currentUser = { ...c, login: c.username }; OFFLINE = true; }
-            else { BOOT_ERR = 'offline'; return; }
-          } else if (e.status === 401) { LS.del(ME_KEY); return; }
+          if (saved && (e.network || e.status === 429 || e.status >= 500)) { currentUser = { ...c, login: c.username }; OFFLINE = true; }
+          else if (e.network) { BOOT_ERR = 'offline'; return; }
+          else if (e.status === 401) { LS.del(ME_KEY); return; }
           else throw e;
         }
         NAMES[currentUser.id] = currentUser.name;
@@ -732,7 +736,7 @@
     }
     async function doLogout() {
       try { await flushPending(); } catch (_) {}
-      try { await api('POST', '/api/logout', {}, { noAuthRedirect: true }); } catch (_) {}
+      try { await api('POST', '/api/logout', {}, { noAuthRedirect: true, wait: 5000 }); } catch (_) {}
       const left = loadJSON(pendKey(), []).length, risky = LS.mem.has(stKey()) || LS.mem.has(pendKey());
       if (!left) { LS.del(stKey()); LS.del(pendKey()); }
       LS.del(ME_KEY);
@@ -758,7 +762,7 @@
           const drop = () => LS.set(pendKey(), JSON.stringify(loadJSON(pendKey(), []).filter(x => x !== k)));
           if (!st) { drop(); continue; }
           try {
-            const r = await api('PUT', '/api/state', { book_id: st.book_id, item_id: st.item_id, data: st });
+            const r = await api('PUT', '/api/state', { book_id: st.book_id, item_id: st.item_id, data: st }, { wait: 20000 });
             const all = loadJSON(stKey(), {}), now = all[k];
             if (now && JSON.stringify(now) !== JSON.stringify(st)) continue;   // 보내는 사이 또 바뀌었으면 남겨 두었다가 다시 보낸다
             if (r.stale) { all[k] = r.stale; LS.set(stKey(), JSON.stringify(all)); adoptState(st.book_id, st.item_id, r.stale); showToast('다른 기기에서 나중에 고친 기록으로 바꿨습니다.'); }
@@ -769,6 +773,8 @@
     }
     window.addEventListener('online', () => { flushPending(); refreshStates(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStates(); });
+    // 와이파이가 그대로인 채 인터넷만 돌아오면 online 신호가 없으므로 1분마다 다시 해 본다
+    setInterval(() => { if (!currentUser || document.hidden) return; if (OFFLINE) refreshStates(); else if (loadJSON(pendKey(), []).length) flushPending(); }, 61000);
     let _saves = 0, _loadedAt = 0;
     // 고친 시각. 불러온 기록보다 항상 커야 시계가 늦은 기기에서 고친 것도 저장된다.
     function touchState(st) { _saves++; st.updated = Math.max(Date.now(), (st.updated || 0) + 1); }
@@ -794,6 +800,7 @@
       try {
         const r = await api('GET', '/api/state');
         if (stKey() !== key) return [];
+        if (OFFLINE) { OFFLINE = false; gradeSync(); }   // 저장된 화면으로 열었다가 서버에 연결됨
         const cache = loadJSON(key, {});
         if (_saves !== n) return Object.values(cache);   // 받는 사이 새로 고친 기록이 있으면 옛 목록으로 덮지 않는다
         const pend = new Set([...before, ...loadJSON(pendKey(), [])]);
@@ -1075,7 +1082,7 @@
       ITEM_MAP.clear(); currentBookItems.forEach(i => ITEM_MAP.set(i.id, i));
       userStates.clear(); STARS.clear();
       if (currentUser) {
-        const list = await cloudLoadStates();
+        const list = OFFLINE ? Object.values(loadJSON(stKey(), {})) : await cloudLoadStates();   // 연결이 안 되면 먼저 열고 뒤에서 다시 받는다(refreshStates)
         STARS.clear();
         list.forEach(st => { if (st.book_id === prefs.bookId) userStates.set(st.item_id, st); keepStar(st); });
         refreshMyQuestions();
@@ -3219,7 +3226,7 @@
       try {
         for (const e of gQueue()) {
           try {
-            const r = await api('POST', '/api/grades', { book_id: e.book_id, title: e.title, range: e.range, taken: e.taken, items: e.items });
+            const r = await api('POST', '/api/grades', { book_id: e.book_id, title: e.title, range: e.range, taken: e.taken, items: e.items }, { wait: 20000 });
             gQSet(gQueue().filter(x => x.local !== e.local)); n++;
             if (G && G.rec && G.rec.local === e.local) { G.rec.id = r.id; G.rec.local = null; }
           } catch (err) {
@@ -3392,7 +3399,7 @@
     async function gradeLoadHistory() {
       const box = document.getElementById('g-hist'); if (!box) return;
       let list = [], offline = false;
-      try { list = (await api('GET', '/api/grades')).grades; } catch (_) { offline = true; }
+      try { list = (await api('GET', '/api/grades', undefined, { wait: 10000 })).grades; } catch (_) { offline = true; }
       if (!document.getElementById('g-hist')) return;
       const q = gQueue();
       if (!list.length && !q.length) { box.textContent = offline ? '기록을 불러오지 못했습니다. 인터넷 연결을 확인하세요.' : '아직 채점 기록이 없습니다.'; return; }
@@ -3423,7 +3430,7 @@
       });
       const btn = document.getElementById('g-submit'); if (btn) { btn.disabled = true; btn.textContent = '저장 중…'; }
       let res;
-      try { res = await api('POST', '/api/grades', { book_id: G.bookId, title: bookTitleOf(G.bookId), range: G.rangeText, items }); }
+      try { res = await api('POST', '/api/grades', { book_id: G.bookId, title: bookTitleOf(G.bookId), range: G.rangeText, items }, { wait: 20000 }); }
       catch (e) {
         if (!e.network) { if (btn) { btn.disabled = false; btn.textContent = '채점하기'; } showToast(e.message || '채점 기록을 저장하지 못했습니다.', true); return; }
         const local = 'L' + Date.now() + Math.random().toString(36).slice(2, 6);   // 오프라인: 기기에 보관했다가 연결되면 자동 저장
