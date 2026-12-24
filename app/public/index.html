@@ -69,6 +69,14 @@
     .pl-on .pl-tx{cursor:pointer}
     .pl-tx::selection{background:rgba(37,99,235,.28);color:transparent}
     .pl-chip{padding:3px 9px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font-size:11px;font-weight:800;cursor:pointer}
+    /* ---- 문제·해설 크게 보기 ---- */
+    [data-zoom]{cursor:zoom-in}
+    .zm{position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;background:rgba(17,24,39,.92)}
+    .zm-bar{display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 12px 8px;color:#fff;font-size:14px;font-weight:700}
+    .zm-bar button{min-width:44px;height:44px;padding:0 10px;border:0;border-radius:12px;background:rgba(255,255,255,.16);color:#fff;font:inherit;cursor:pointer}
+    .zm-view{flex:1;min-height:0;display:flex;overflow:auto;overscroll-behavior:contain;touch-action:pan-x pan-y;cursor:grab}
+    .zm-in{flex:none;margin:auto;width:calc(min(100%,1000px)*var(--z,1));background:#fff;user-select:none;-webkit-user-select:none}
+    .zm-in>*{pointer-events:none}
     .toast-enter { animation: slideUp 0.2s ease-out; }
     @keyframes slideUp {
       from { transform: translate(-50%, 14px); opacity: 0; }
@@ -325,6 +333,59 @@
         document.getElementById('m-ok').onclick = () => close(true);
       });
     }
+
+    /* ---- 문제·해설 크게 보기: data-zoom 을 붙인 상자를 칠한 부분·필기까지 그대로 복사해 띄운다 ---- */
+    const ZOOM_HINT = ' <span class="font-normal text-gray-400">누르면 크게 보기</span>', ZOOM_MAX = 6;
+    function openZoom(src) {
+      const copy = src.cloneNode(true), cvs = src.querySelectorAll('canvas');
+      copy.querySelectorAll('canvas').forEach((c, i) => { if (cvs[i].width && cvs[i].height) c.getContext('2d').drawImage(cvs[i], 0, 0); });   // 복사한 canvas 는 비어 있음
+      copy.querySelectorAll('.pl-tx').forEach(e => e.remove());
+      [copy, ...copy.querySelectorAll('*')].forEach(e => { e.removeAttribute('id'); e.removeAttribute('data-zoom'); });
+      const box = document.createElement('div'), back = document.activeElement, label = src.dataset.zoom;
+      box.className = 'zm'; box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-label', label + ' 크게 보기');
+      box.innerHTML = `<div class="zm-bar"><span style="flex:1">${label}</span><button type="button" data-zm="-1" aria-label="축소">－</button><button type="button" data-zm="0" aria-label="원래 크기">100%</button><button type="button" data-zm="1" aria-label="확대">＋</button><button type="button" data-zm="x" aria-label="닫기">✕</button></div><div class="zm-view"><div class="zm-in"></div></div>`;
+      const view = box.querySelector('.zm-view'), inner = box.querySelector('.zm-in'), pct = box.querySelector('[data-zm="0"]'), shut = box.querySelector('[data-zm="x"]');
+      inner.append(copy);
+      let z = 1, pin = null, drag = null, moved = false;
+      const at = (x, y) => { const r = inner.getBoundingClientRect(); return { x: (x - r.left) / r.width, y: (y - r.top) / r.height }; };
+      // 그림의 p 지점이 화면의 (x, y)에 오도록 확대
+      const zoom = (nz, x, y, p = at(x, y)) => {
+        z = Math.min(ZOOM_MAX, Math.max(1, nz)); inner.style.setProperty('--z', z); pct.textContent = Math.round(z * 100) + '%';
+        const r = inner.getBoundingClientRect(); view.scrollLeft += r.left + p.x * r.width - x; view.scrollTop += r.top + p.y * r.height - y;
+      };
+      const mid = () => { const r = view.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
+      const close = () => { box.remove(); document.documentElement.style.overflow = ''; document.removeEventListener('keydown', onKey); if (back && back.isConnected) back.focus({ preventScroll: true }); };
+      const onKey = (e) => {
+        if (e.key === 'Escape') close();
+        else if (e.key === '+' || e.key === '=') zoom(z * 1.5, ...mid());
+        else if (e.key === '-') zoom(z / 1.5, ...mid());
+        else if (e.key === 'Tab') { const b = [...box.querySelectorAll('button')], i = b.indexOf(document.activeElement); e.preventDefault(); b[(i + (e.shiftKey ? b.length - 1 : 1)) % b.length].focus(); }
+      };
+      box.querySelector('.zm-bar').onclick = (e) => { const b = e.target.closest('[data-zm]'); if (!b) return; const v = b.dataset.zm; if (v === 'x') close(); else zoom(v === '0' ? 1 : z * (v === '1' ? 1.5 : 1 / 1.5), ...mid()); };
+      const opened = Date.now();
+      view.onclick = (e) => { if (e.target === view && !moved && Date.now() - opened > 400) close(); };   // 두 번 눌러 연 경우 바로 닫히지 않게
+      inner.ondblclick = (e) => zoom(z > 1 ? 1 : 2.5, e.clientX, e.clientY);
+      view.addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoom(z * Math.exp(-e.deltaY / 200), e.clientX, e.clientY); } }, { passive: false });
+      // 두 손가락 확대. 한 손가락 이동은 브라우저 스크롤에 맡긴다.
+      const two = ([a, b]) => ({ d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1, x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
+      view.addEventListener('touchstart', (e) => { if (e.touches.length === 2) { const t = two(e.touches); pin = { d: t.d, z, p: at(t.x, t.y) }; } }, { passive: true });
+      view.addEventListener('touchmove', (e) => { if (!pin || e.touches.length !== 2) return; if (e.cancelable) e.preventDefault(); const t = two(e.touches); zoom(pin.z * t.d / pin.d, t.x, t.y, pin.p); }, { passive: false });
+      view.addEventListener('touchend', () => { pin = null; });
+      view.addEventListener('touchcancel', () => { pin = null; });
+      // 마우스로 끌어서 이동
+      view.onpointerdown = (e) => { moved = false; if (e.pointerType === 'mouse' && e.button === 0) drag = { x: e.clientX, y: e.clientY, l: view.scrollLeft, t: view.scrollTop }; };
+      view.onpointermove = (e) => { if (!drag) return; if (!e.buttons) { drag = null; return; } const dx = e.clientX - drag.x, dy = e.clientY - drag.y; if (Math.hypot(dx, dy) > 4) moved = true; view.scrollLeft = drag.l - dx; view.scrollTop = drag.t - dy; };
+      view.onpointerup = () => { drag = null; };
+      document.addEventListener('keydown', onKey);
+      document.documentElement.style.overflow = 'hidden';
+      document.body.append(box); shut.focus();
+    }
+    document.addEventListener('click', (e) => {
+      const src = e.target.closest && e.target.closest('[data-zoom]');
+      if (!src || e.target.closest('.hl-layer,.sk-ov,.pl-on')) return;   // 형광펜·필기 중에는 그대로 칠하고 쓴다
+      const sel = getSelection(); if (!sel.isCollapsed && src.contains(sel.anchorNode)) return;   // 해설 글자를 고르는 중
+      openZoom(src);
+    });
 
     function formatTime(ts) {
       if (!ts) return '-';
@@ -2777,7 +2838,7 @@
       if (explPdf && explUrl) { try { pdfLay = await pdfExplLayout(prefs.bookId, item.id); } catch (_) {} }
       if (currentRoute !== route || !currentUser) return;   // 기다리는 사이 다른 화면으로 옮겼으면 그리지 않는다
       if (hlHistoryKey !== draftKey(item.id)) { hlHistory = []; hlHistoryKey = draftKey(item.id); }
-      DETAIL_PDF = pdfLay && pdfLay.lines.length ? { key: prefs.bookId + '/' + item.id, lay: pdfLay, tip: false } : null;
+      DETAIL_PDF = pdfLay && pdfLay.lines.length ? { key: prefs.bookId + '/' + item.id, lay: pdfLay } : null;
 
       const content = `
         <div class="p-4 space-y-4 dt-grid">
@@ -2823,9 +2884,9 @@
 
           <!-- Problem Image -->
           <div class="bg-white rounded-2xl p-2 card-shadow dt-prob">
-            <div class="text-xs font-bold text-gray-500 px-2 py-1">문제</div>
+            <div class="text-xs font-bold text-gray-500 px-2 py-1">문제${probUrl && !hlEnabled ? ZOOM_HINT : ''}</div>
             ${probUrl ? `
-              <div class="relative select-none overflow-hidden rounded-xl border border-gray-100" data-hl-target="prob">
+              <div class="relative select-none overflow-hidden rounded-xl border border-gray-100" data-hl-target="prob" data-zoom="문제">
                 <img src="${probUrl}" class="w-full h-auto block pointer-events-none" draggable="false" />
                 <div class="hl-layer ${hlEnabled ? '' : 'disabled'} ${prefs.penMode === 'eraser' ? 'hl-eraser-mode' : ''}" id="layer-prob"></div>
               </div>
@@ -2845,9 +2906,9 @@
 
           <!-- Explanation Image -->
           <div class="bg-white rounded-2xl p-2 card-shadow dt-expl">
-            <div class="text-xs font-bold text-gray-500 px-2 py-1">해설${explPdf ? ' <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700">PDF</span>' : ''}</div>
+            <div class="text-xs font-bold text-gray-500 px-2 py-1">해설${explPdf ? ' <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-50 text-sky-700">PDF</span>' : ''}${explUrl && !hlEnabled ? ZOOM_HINT : ''}</div>
             ${DETAIL_PDF ? pdfExplHtml(DETAIL_PDF.lay) : explUrl ? `
-              <div class="relative select-none overflow-hidden rounded-xl border border-gray-100" data-hl-target="expl">
+              <div class="relative select-none overflow-hidden rounded-xl border border-gray-100" data-hl-target="expl" data-zoom="해설">
                 <img src="${explUrl}" class="w-full h-auto block pointer-events-none" draggable="false" />
                 <div class="hl-layer ${hlEnabled ? '' : 'disabled'} ${prefs.penMode === 'eraser' ? 'hl-eraser-mode' : ''}" id="layer-expl"></div>
               </div>
@@ -2945,7 +3006,7 @@
         }).join('');
         return `<div class="pl-line" data-pl="${i}" style="top:${(L.hy * 100).toFixed(3)}%;height:${(L.hh * 100).toFixed(3)}%"><div class="pl-hl" style="left:${(Math.max(0, L.x - 0.004) * 100).toFixed(3)}%;width:${(Math.min(1, L.w + 0.008) * 100).toFixed(3)}%;top:${(((L.y - L.hy) / L.hh) * 100).toFixed(2)}%;height:${((L.h / L.hh) * 100).toFixed(2)}%"></div>${tx}</div>`;
       }).join('');
-      return `${chips}<div class="pdf-expl overflow-hidden rounded-xl border border-gray-100 ${hlEnabled ? 'pl-on' : ''}" data-pdf-expl="1">
+      return `${chips}<div class="pdf-expl overflow-hidden rounded-xl border border-gray-100 ${hlEnabled ? 'pl-on' : ''}" data-pdf-expl="1" data-zoom="해설">
           <img src="${lay.url}" class="w-full h-auto block pointer-events-none select-none" draggable="false" alt="PDF 해설" />
           <div class="pl-steps">${bands}</div>
           <div class="pl-layer" id="pl-layer">${lines}</div>
@@ -3503,7 +3564,7 @@
           if (box.innerHTML) { box.innerHTML = ''; im.textContent = '해설 보기'; return; }
           box.innerHTML = '<div class="text-xs text-gray-400 py-2">불러오는 중…</div>';
           let url = null; try { url = await getImageUrl(G.rec.book_id, 'expl', id); } catch (_) {}
-          box.innerHTML = url ? `<img src="${url}" class="w-full rounded-lg border" alt="해설">` : '<div class="text-xs text-gray-400 py-2">해설 이미지가 없습니다.</div>';
+          box.innerHTML = url ? `<div data-zoom="해설"><img src="${url}" class="w-full rounded-lg border" alt="해설"></div>` : '<div class="text-xs text-gray-400 py-2">해설 이미지가 없습니다.</div>';
           im.textContent = '해설 닫기'; return;
         }
         const sf = t.closest('[data-g-self]');
@@ -3652,7 +3713,7 @@
           <div class="rv-tool sticky top-14 z-20">${skToolbarHtml({ overlay: true })}</div>
 
           <div class="bg-white rounded-2xl p-2 card-shadow rv-prob">
-            <div class="sk-ovwrap">
+            <div class="sk-ovwrap" ${probUrl ? 'data-zoom="문제"' : ''}>
               ${probUrl ? `<img src="${probUrl}" class="w-full h-auto rounded-xl block pointer-events-none select-none" draggable="false" />` : `<div class="p-6 text-center text-sm text-gray-400">문제 이미지 없음</div>`}
               <div id="rv-hl-prob" style="position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;display:none"></div>
               <canvas id="sk-ov" class="sk-ov off"></canvas>
@@ -3695,7 +3756,7 @@
           <details id="rv-expl-box" class="bg-white rounded-2xl card-shadow rv-expl">
             <summary class="px-4 py-3 text-sm font-bold text-gray-800 cursor-pointer">해설 보기</summary>
             <div class="p-3 border-t border-gray-100">
-              ${explUrl ? `<div style="position:relative"><img src="${explUrl}" class="w-full h-auto rounded-xl block" /><div id="rv-hl-expl" style="position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;display:none"></div></div>` : `<div class="text-xs text-gray-400 text-center py-4">해설 이미지가 없습니다.</div>`}
+              ${explUrl ? `<div style="position:relative" data-zoom="해설"><img src="${explUrl}" class="w-full h-auto rounded-xl block" /><div id="rv-hl-expl" style="position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;display:none"></div></div>` : `<div class="text-xs text-gray-400 text-center py-4">해설 이미지가 없습니다.</div>`}
             </div>
           </details>
         </div>
@@ -4621,7 +4682,7 @@
           if (plLine && DETAIL_PDF) {
             const sel = window.getSelection ? String(window.getSelection() || '') : '';
             if (sel.trim()) return;   // 글자를 고르는 중이면 칠하지 않음
-            if (!hlEnabled) { if (!DETAIL_PDF.tip) { DETAIL_PDF.tip = true; showToast('위의 "형광펜 켜기"를 누르면 줄을 칠할 수 있어요.'); } return; }
+            if (!hlEnabled) return;
             togglePdfLine(activeDetailItemId, state, Number(plLine.dataset.pl));
             return;
           }
