@@ -1140,6 +1140,7 @@
       if (!books.some(b => b.id === prefs.bookId)) prefs.bookId = books[0] ? books[0].id : '';
       try { currentBookItems = prefs.bookId ? await getBookItems(prefs.bookId) : []; }
       catch (_) { prefs.bookId = ''; currentBookItems = []; }
+      if (!(getCurrentBook()?.units || []).some(u => u.code === searchUnit)) searchUnit = '';   // 바꾼 교재에 없는 대단원
       ITEM_MAP.clear(); currentBookItems.forEach(i => ITEM_MAP.set(i.id, i));
       userStates.clear(); STARS.clear();
       if (currentUser) {
@@ -2334,7 +2335,7 @@
             <form id="quick-find-form" class="flex flex-wrap gap-2">
               ${book.scheme !== 'seq' ? `
                 <select id="qf-unit" class="flex-1 min-w-[90px] px-3 py-2.5 rounded-xl border border-gray-200 text-sm bg-white outline-none">
-                  ${units.map(u => `<option value="${escapeHtml(u.code)}">${escapeHtml(u.code)}. ${escapeHtml(u.name)}</option>`).join('')}
+                  ${units.map(u => `<option value="${escapeHtml(u.code)}" ${u.code === searchUnit ? 'selected' : ''}>${escapeHtml(u.code)}. ${escapeHtml(u.name)}</option>`).join('')}
                 </select>
               ` : ''}
               ${book.scheme === 'kind' && kinds.length > 0 ? `
@@ -2350,7 +2351,7 @@
 
           <button type="button" data-nav="/grade" class="w-full text-left bg-white rounded-2xl p-4 card-shadow hover:bg-gray-50 transition cursor-pointer flex items-center justify-between gap-3">
             <div class="pointer-events-none"><div class="text-sm font-bold text-gray-900">✅ 채점하기</div>
-            <div class="text-xs text-gray-500 mt-0.5">객관식 OMR · 주관식 숫자 입력 · 증명 등은 직접 채점. 기록이 남고 틀린 문항은 오답노트에 자동으로 담깁니다.</div></div>
+            <div class="text-xs text-gray-500 mt-0.5">객관식 OMR·번호 입력 · 주관식 숫자·ㄱㄴㄷ 입력 · 증명 등은 직접 채점. 기록이 남고 틀린 문항은 오답노트에 자동으로 담깁니다.</div></div>
             <span class="text-brand-600 pointer-events-none">${ICONS.right}</span>
           </button>
 
@@ -2565,6 +2566,9 @@
       updateOfflineStatus();
       const sel = document.getElementById('home-book-select');
       if (sel) sel.onchange = async () => { prefs.bookId = sel.value; savePrefs(); await loadAppData(); render(); };
+
+      const qu = document.getElementById('qf-unit');
+      if (qu) qu.onchange = () => { searchUnit = qu.value; };   // 검색 화면과 같은 대단원을 쓰고, 홈으로 돌아와도 남긴다
 
       const qf = document.getElementById('quick-find-form');
       if (qf) qf.onsubmit = (e) => {
@@ -3199,8 +3203,25 @@
       if (/^[①-⑤]$/.test(a)) return { m: 'mc', key: a };
       if (it.is_choice && /^[1-5]$/.test(a)) return { m: 'mc', key: CIRC[Number(a) - 1] };
       if (/^-?\d+$/.test(a)) return { m: 'num', key: String(parseInt(a, 10)) };
-      return { m: 'self', key: '' };
+      const l = letterAns(a);
+      return l ? { m: 'num', key: l } : { m: 'self', key: '' };   // 글자 답도 주관식 입력(num)으로 채점
     }
+    // "ㄱ, ㄴ, ㄹ" · "(가), (다)" · "a, c" 처럼 보기 기호만 고른 답이면 기호만 남기고, 아니면 ''
+    const LETTERS = ['ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ', '가나다라마바사아자차카타파하', 'abcde'];
+    const JAMO2 = { 'ㄳ': 'ㄱㅅ', 'ㄵ': 'ㄴㅈ', 'ㄶ': 'ㄴㅎ', 'ㄺ': 'ㄹㄱ', 'ㄻ': 'ㄹㅁ', 'ㄼ': 'ㄹㅂ', 'ㄽ': 'ㄹㅅ', 'ㄾ': 'ㄹㅌ', 'ㄿ': 'ㄹㅍ', 'ㅀ': 'ㄹㅎ', 'ㅄ': 'ㅂㅅ' };   // 한글 자판은 ㄹㅁ 을 ㄻ 으로 합친다
+    function letterAns(s) {
+      const t = String(s || '').normalize('NFC').toLowerCase().replace(/[ㄳ-ㅄ]/g, c => JAMO2[c] || c).replace(/[\s,.·ㆍ、()$]/g, '');
+      return LETTERS.some(l => [...t].every(c => l.includes(c))) ? t : '';
+    }
+    // 주관식 답이 맞는지 (채점하기·오답노트 복습 공통)
+    // shortcut: 정답이 가나다 순이면 고른 순서는 따지지 않는다. "순서대로 나열" 문항의 정답이 마침 가나다 순이면 순서가 틀려도 맞음이 된다. 그런 문항이 많아지면 교재에 순서 표시를 둔다.
+    function numOk(my, key) {
+      const v = String(my || '').trim().replace(/[−–﹣－]/g, '-');
+      if (/^-?\d+$/.test(key)) return /^-?\d+$/.test(v) && String(parseInt(v, 10)) === key;
+      const l = letterAns(v), sort = (x) => [...x].sort().join('');
+      return !!l && (l === key || (sort(key) === key && sort(l) === key));
+    }
+    const numHint = (key) => /\d/.test(key) ? '숫자 입력' : '예: ' + (/[a-e]/.test(key) ? 'abcd' : /[ㄱ-ㅎ]/.test(key) ? 'ㄱㄴㄷ' : '가나다');
     // 저장된 정답의 수식 표기(LaTeX)를 읽을 수 있는 글자로 바꿉니다. 예: \dfrac{15}{16} → 15/16, 3\sqrt{3} → 3√3
     function ansText(s) {
       const M = { pm: '±', leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', times: '×', cdot: '·', cdots: '⋯', pi: 'π', theta: 'θ', alpha: 'α', beta: 'β', angle: '∠', mid: '|', sum: 'Σ', infty: '∞' };
@@ -3358,18 +3379,40 @@
       if (!c.length) return '조건에 맞는 문항이 없습니다.';
       const ks = c.map(gradeKey);
       const mc = ks.filter(k => k.m === 'mc').length, nm = ks.filter(k => k.m === 'num').length, sf = ks.filter(k => k.m === 'self').length;
-      return `선택된 문항 <b>${c.length}</b>개 · 객관식 ${mc} · 주관식(숫자) ${nm} · 직접 채점 ${sf}` + (sf === c.length ? '<br><span class="text-amber-700 font-semibold">자동으로 채점할 수 있는 정답(객관식 번호·정수)이 등록되지 않은 문항들입니다. 모두 해설을 보고 직접 채점합니다.</span>' : '') + (c.length > GRADE_CAP ? `<br><span class="text-amber-700 font-semibold">한 번에 최대 ${GRADE_CAP}문항까지 채점합니다. 앞쪽 ${GRADE_CAP}문항으로 만들어집니다. 번호 범위를 나누어 쓰세요.</span>` : '');
+      return `선택된 문항 <b>${c.length}</b>개 · 객관식 ${mc} · 주관식 ${nm} · 직접 채점 ${sf}` + (sf === c.length ? '<br><span class="text-amber-700 font-semibold">자동으로 채점할 수 있는 정답(객관식 번호·정수·ㄱㄴㄷ)이 등록되지 않은 문항들입니다. 모두 해설을 보고 직접 채점합니다.</span>' : '') + (c.length > GRADE_CAP ? `<br><span class="text-amber-700 font-semibold">한 번에 최대 ${GRADE_CAP}문항까지 채점합니다. 앞쪽 ${GRADE_CAP}문항으로 만들어집니다. 번호 범위를 나누어 쓰세요.</span>` : '');
     }
     function gradeRowHtml(r) {
       const a = G.ans[r.id] || '';
       let inp = '';
       if (r.m === 'mc') inp = `<div class="flex gap-1.5">${CIRC.map(c => `<button type="button" data-g-mc="${escapeHtml(r.id)}" data-v="${c}" class="g-bub w-9 h-9 rounded-full border text-base font-bold cursor-pointer ${a === c ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-gray-500 border-gray-300'}">${c}</button>`).join('')}</div>`;
-      else if (r.m === 'num') inp = `<input type="text" inputmode="text" autocomplete="off" data-g-num="${escapeHtml(r.id)}" value="${escapeHtml(a)}" placeholder="숫자 입력" class="w-32 px-3 py-2 rounded-lg border border-gray-300 text-sm font-bold outline-none focus:border-brand-600" />`;
+      else if (r.m === 'num') inp = `<input type="text" inputmode="text" autocomplete="off" data-g-num="${escapeHtml(r.id)}" value="${escapeHtml(a)}" placeholder="${numHint(r.key)}" autocapitalize="off" class="w-32 px-3 py-2 rounded-lg border border-gray-300 text-sm font-bold outline-none focus:border-brand-600" />`;
       else inp = `<span class="text-[11px] px-2 py-1 rounded-full bg-amber-50 text-amber-800 font-bold">직접 채점</span><span class="text-[11px] text-gray-400">제출 후 해설을 보고 채점</span>`;
       return `<div class="flex items-center gap-3 px-3 py-2 ${r.m === 'self' ? 'bg-gray-50/60' : ''}" data-g-row="${escapeHtml(r.id)}">
         <div class="w-14 shrink-0 text-sm font-extrabold text-gray-900">${escapeHtml(r.label)}</div>
         <div class="flex items-center gap-2 flex-wrap">${inp}</div>
       </div>`;
+    }
+    // ---- 번호로 입력하기: 객관식 답을 5314 처럼 이어 쓰면 아래 OMR 에 차례로 표시 (0 = 비움) ----
+    const mcRows = () => G.rows.filter(r => r.m === 'mc');
+    const bulkText = () => mcRows().map(r => CIRC.indexOf(G.ans[r.id]) + 1).join('').replace(/0+$/, '');
+    function bulkHint(v, warn) {
+      const rows = mcRows(), next = rows[v.length];
+      return (warn ? `<b class="text-rose-600">${warn}</b><br>` : '') + `객관식 ${rows.length}문항 중 <b>${v.length}</b>번째까지 입력 · ` + (next ? `다음은 <b>${escapeHtml(next.label)}</b>` : '모두 입력했습니다');
+    }
+    function paintMc(id) {
+      document.querySelectorAll(`[data-g-mc="${CSS.escape(id)}"]`).forEach(b => {
+        const on = G.ans[id] === b.dataset.v;
+        b.className = 'g-bub w-9 h-9 rounded-full border text-base font-bold cursor-pointer ' + (on ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-gray-500 border-gray-300');
+      });
+    }
+    function bulkInput(el) {
+      const rows = mcRows(), t = el.value.normalize('NFKC').replace(/\D/g, ''), v = t.slice(0, rows.length).replace(/[6-9]/g, '0');
+      const bad = t.slice(0, rows.length).search(/[6-9]/);
+      const warn = bad >= 0 ? `${escapeHtml(rows[bad].label)}의 ${t[bad]}번은 없는 번호라 비워 두었습니다.` : t.length > rows.length ? `객관식보다 ${t.length - rows.length}개 더 입력해 뒤의 번호는 뺐습니다.` : '';
+      if (el.value !== v) el.value = v;
+      rows.forEach((r, i) => { const a = v[i] > 0 ? CIRC[v[i] - 1] : ''; if ((G.ans[r.id] || '') !== a) { G.ans[r.id] = a; paintMc(r.id); } });
+      document.getElementById('g-bulk-hint').innerHTML = bulkHint(v, warn);
+      gradeCountAnswered(); gradeDraftSave();
     }
     function renderGradeSheet() {
       const auto = G.rows.filter(r => r.m !== 'self').length;
@@ -3379,7 +3422,14 @@
             <div><h1 class="text-lg font-extrabold text-gray-900">${escapeHtml(bookTitleOf(G.bookId))}</h1><div class="text-xs text-gray-500">${escapeHtml(G.rangeText)} · ${G.rows.length}문항</div></div>
             <button type="button" data-g-back class="text-xs font-bold text-gray-500 px-2 py-1">← 설정</button>
           </div>
-          <div class="text-xs text-gray-500 bg-white rounded-xl p-3 card-shadow">객관식은 번호를 누르고, 주관식은 정수를 입력하세요. <b>직접 채점</b> 문항(증명·서술형 등)은 제출 후 해설을 보고 스스로 맞음/틀림을 표시합니다. 풀던 내용은 자동으로 임시 저장됩니다.</div>
+          <div class="text-xs text-gray-500 bg-white rounded-xl p-3 card-shadow">객관식은 번호를 누르고, 주관식은 정수나 <b>ㄱㄴㄷ · 가나다 · abcd</b>를 입력하세요. 기호는 쉼표 없이 이어 써도 됩니다. <b>직접 채점</b> 문항(증명·서술형 등)은 제출 후 해설을 보고 스스로 맞음/틀림을 표시합니다. 풀던 내용은 자동으로 임시 저장됩니다.</div>
+          ${mcRows().length ? `<div class="bg-white rounded-2xl p-4 card-shadow space-y-2">
+            <label for="g-bulk" class="text-sm font-bold text-gray-900 block">번호 입력으로 답안 입력하기</label>
+            <div class="text-xs text-gray-500">객관식 답만 문항 순서대로 이어 쓰세요. 예: 5번, 3번, 1번, 4번이면 <b>5314</b>. 비워 둘 문항은 <b>0</b>을 쓰고, 주관식과 직접 채점 문항은 건너뜁니다.</div>
+            <textarea id="g-bulk" rows="2" inputmode="numeric" autocomplete="off" placeholder="5314…" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-lg font-bold outline-none" style="letter-spacing:.25em;resize:vertical">${bulkText()}</textarea>
+            <div id="g-bulk-hint" class="text-xs text-gray-600" aria-live="polite">${bulkHint(bulkText())}</div>
+          </div>
+          <h2 class="text-sm font-bold text-gray-900 pt-1">OMR 마킹으로 채점하기</h2>` : ''}
           <div class="bg-white rounded-2xl card-shadow divide-y divide-gray-100 overflow-hidden">${G.rows.map(gradeRowHtml).join('')}</div>
         </div>
         <div class="fixed left-1/2 -translate-x-1/2 w-full max-w-[600px] px-3 z-30" style="bottom:${TABLET ? 12 : 76}px">
@@ -3486,7 +3536,7 @@
         const my = String(G.ans[r.id] || '').trim().replace(/[−–﹣－]/g, '-');
         if (r.m === 'self') return { id: r.id, m: 'self', r: 'p', a: 0, my: '', key: '' };
         if (!my) return { id: r.id, m: r.m, r: 'n', a: 0, my: '', key: r.key };
-        const ok = r.m === 'mc' ? my === r.key : (/^-?\d+$/.test(my) && String(parseInt(my, 10)) === r.key);
+        const ok = r.m === 'mc' ? my === r.key : numOk(my, r.key);
         return { id: r.id, m: r.m, r: ok ? 'o' : 'x', a: 1, my, key: r.key };
       });
       const btn = document.getElementById('g-submit'); if (btn) { btn.disabled = true; btn.textContent = '저장 중…'; }
@@ -3515,6 +3565,7 @@
       if (bk) bk.onchange = async () => { G.units = new Set(); prefs.bookId = bk.value; savePrefs(); await loadAppData(); gradeRerender(); };
       ['g-from', 'g-to'].forEach(id => { const el = document.getElementById(id); if (el) el.oninput = () => { G[id === 'g-from' ? 'from' : 'to'] = el.value.replace(/[^0-9]/g, ''); if (el.value !== G[id === 'g-from' ? 'from' : 'to']) el.value = G[id === 'g-from' ? 'from' : 'to']; document.getElementById('g-sum').innerHTML = gradeSummaryHtml(); }; });
       if (root) root.querySelectorAll('[data-g-num]').forEach(el => el.oninput = () => { G.ans[el.dataset.gNum] = el.value; gradeCountAnswered(); gradeDraftSave(); });
+      const bulk = document.getElementById('g-bulk'); if (bulk) bulk.oninput = () => bulkInput(bulk);
       const submit = document.getElementById('g-submit'); if (submit) submit.onclick = gradeSubmit;
       const start = document.getElementById('g-start');
       if (start) start.onclick = () => {
@@ -3533,10 +3584,8 @@
         if (mc) {
           const id = mc.dataset.gMc, v = mc.dataset.v;
           G.ans[id] = G.ans[id] === v ? '' : v;
-          app.querySelectorAll(`[data-g-mc="${CSS.escape(id)}"]`).forEach(b => {
-            const on = G.ans[id] === b.dataset.v;
-            b.className = 'g-bub w-9 h-9 rounded-full border text-base font-bold cursor-pointer ' + (on ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-gray-500 border-gray-300');
-          });
+          paintMc(id);
+          const bulk = document.getElementById('g-bulk'); if (bulk) { bulk.value = bulkText(); document.getElementById('g-bulk-hint').innerHTML = bulkHint(bulk.value); }
           gradeCountAnswered(); gradeDraftSave(); return;
         }
         if (t.closest('[data-g-back]')) {
@@ -3697,7 +3746,7 @@
       const [probUrl, explUrl] = await Promise.all([getImageUrl(prefs.bookId, 'prob', item.id), item.has_expl ? getImageUrl(prefs.bookId, 'expl', item.id) : null]);
       const rvExplBoxes = item.has_expl ? await explBoxesFor(prefs.bookId, item.id, state.hl && state.hl.expl) : [];
       if (currentRoute !== route || !currentUser) return;
-      // 채점하기와 같은 규칙: 객관식·정수만 자동 채점하고, 분수·식·서술형은 정답을 보고 스스로 채점합니다.
+      // 채점하기와 같은 규칙: 객관식·정수·보기 기호(ㄱㄴㄷ)만 자동 채점하고, 분수·식·서술형은 정답을 보고 스스로 채점합니다.
       const rvKey = gradeKey(item), hasAnswer = rvKey.m !== 'self';
       const wl = getWrongLists().list; const wi = wl.findIndex(x => x.s.item_id === item.id);
       const prevW = wi > 0 ? wl[wi - 1] : null;
@@ -3737,7 +3786,7 @@
                 </div>
               ` : `
                 <form id="rv-form" class="flex gap-2">
-                  <input id="rv-input" type="text" placeholder="정답 입력" class="flex-1 px-3.5 py-2.5 rounded-xl border text-sm outline-none" required />
+                  <input id="rv-input" type="text" autocomplete="off" autocapitalize="off" placeholder="${rvKey.key && !/\d/.test(rvKey.key) ? numHint(rvKey.key) : '정답 입력'}" class="flex-1 px-3.5 py-2.5 rounded-xl border text-sm outline-none" required />
                   <button type="submit" class="px-5 py-2.5 rounded-xl bg-brand-600 text-white text-sm font-bold">채점</button>
                 </form>
               `}
@@ -3830,8 +3879,7 @@
       const rvForm = document.getElementById('rv-form');
       if (rvForm) rvForm.onsubmit = (e) => {
         e.preventDefault();
-        const v = document.getElementById('rv-input').value.trim().replace(/[−–﹣－]/g, '-');
-        handleGrade(/^-?\d+$/.test(v) && String(parseInt(v, 10)) === rvKey.key);
+        handleGrade(numOk(document.getElementById('rv-input').value, rvKey.key));
       };
       const sOk = document.getElementById('rv-self-ok');
       const sNo = document.getElementById('rv-self-no');
