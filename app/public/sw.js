@@ -1,8 +1,8 @@
-const CORE = 'pinset-core-v27';
+const CORE = 'pinset-core-v28';
 const DATA = 'pinset-data-v1'; // 문항 데이터·이미지 묶음 (버전을 올려도 지우지 않음)
 // 앱 화면은 './' 하나로만 저장합니다. index.html 은 서버가 './' 로 돌려보내는데, 그렇게 이동된 응답은 브라우저가 화면으로 열어 주지 않습니다.
 const PRE = ['./', 'books.json', 'tailwind.css', 'fonts.css', 'jszip.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
-  'pdfjs/pdf.min.mjs', 'pdfjs/pdf.worker.min.mjs',   // PDF 해설용 (글꼴·문자표 cmaps/standard_fonts 는 처음 쓸 때 저장)
+  'pdfjs/pdf.min.mjs', 'pdfjs/pdf.worker.min.mjs',   // PDF 문제·해설용 (글꼴·문자표 cmaps/standard_fonts 는 처음 쓸 때 저장)
   'fonts/Pretendard-Regular.woff2', 'fonts/Pretendard-Medium.woff2', 'fonts/Pretendard-SemiBold.woff2', 'fonts/Pretendard-Bold.woff2', 'fonts/Pretendard-ExtraBold.woff2'];
 
 self.addEventListener('install', (e) => {

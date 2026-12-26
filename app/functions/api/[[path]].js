@@ -58,7 +58,7 @@ const fileMax = (env) => (env.FILES ? R2_FILE_MAX_BYTES : BOOK_FILE_MAX_BYTES);
 const r2Limit = (env) => (Number(env.R2_LIMIT_MB) || R2_LIMIT_MB) * 1e6;
 const r2Key = (book, kind, item) => `${book}/${kind}/${item}`;
 const R2_OFF = () => J({ error: '파일 저장소(R2)가 사이트에 연결되어 있지 않습니다. 설치 프로그램에서 사이트를 다시 업데이트해 주세요.', code: 'r2_off' }, 503);
-// 해설은 이미지(jpg/png/webp) 또는 PDF. PDF는 서버에서 열어 보지 않고 그대로 저장하며, 화면 그리기·글자 추출은 브라우저(pdf.js)가 합니다.
+// 문제·해설은 이미지(jpg/png/webp) 또는 PDF. PDF는 서버에서 열어 보지 않고 그대로 저장하며, 화면 그리기·글자 추출은 브라우저(pdf.js)가 합니다.
 const isPdf = (buf) => { const b = new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)); for (let i = 0; i + 4 < b.length; i++) if (b[i] === 0x25 && b[i + 1] === 0x50 && b[i + 2] === 0x44 && b[i + 3] === 0x46 && b[i + 4] === 0x2d) return true; return false; };
 // 사이트 파일에 들어 있는 "기본 포함" 교재의 해설을 관리자가 새로 올리면 images 표에 저장하고, 어떤 문항이 바뀌었는지는 settings 의 xov:<교재> 에 {문항ID: {f:"pdf"|"img", v:올린시각}} 로 적어 둡니다.
 const okJsonKey = (s) => okItem(s) && !/["\u0000-\u001f]/.test(s);
@@ -488,7 +488,7 @@ async function handle({ request, env }) {
       const pdf = ct === 'application/pdf';
       if (!buf.byteLength) return ERR(400, '파일이 비어 있습니다.');
       if (buf.byteLength > fileMax(env)) return ERR(413, pdf ? 'PDF가 ' + fileMax(env) / 1e6 + 'MB보다 큽니다. 문항별로 나누거나 용량을 줄여 다시 올려 주세요.' : '이미지가 너무 큽니다.');
-      if (pdf && (kind !== 'expl' || !isPdf(buf))) return ERR(400, kind !== 'expl' ? 'PDF는 해설에만 올릴 수 있습니다.' : 'PDF 파일이 아닙니다.');
+      if (pdf && !isPdf(buf)) return ERR(400, 'PDF 파일이 아닙니다.');
       const type = pdf ? 'application/pdf' : (IMG_TYPES.includes(ct) ? ct : 'image/jpeg');
       const fmt = pdf ? 'pdf' : 'img';
       const ver = Date.now();   // 같은 문항 파일을 다시 올리면 주소(?v=)가 바뀌어 오프라인 저장본도 새것으로 받습니다.
@@ -518,10 +518,10 @@ async function handle({ request, env }) {
         db.prepare("UPDATE settings SET v = CAST(CAST(v AS INTEGER) - COALESCE((SELECT bytes FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?), 0) AS TEXT) WHERE k = 'r2_bytes'").bind(bookId, kind, itemId),
         db.prepare('DELETE FROM r2_files WHERE book_id = ? AND kind = ? AND item_id = ?').bind(bookId, kind, itemId));
       if (bk) {
-        // 업로드 교재: 문항 정보에 "해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지 해설과 PDF 해설이 섞여도 됨)
+        // 업로드 교재: 문항 정보에 "문제·해설 있음 / 형식"을 바로 반영 (같은 교재에 이미지와 PDF가 섞여도 됨)
         st.push(kind === 'expl'
           ? db.prepare("UPDATE book_items SET data = json_set(data, '$.he', 1, '$.ef', ?, '$.ev', ?) WHERE book_id = ? AND item_id = ?").bind(fmt, ver, bookId, itemId)
-          : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1, '$.pv', ?) WHERE book_id = ? AND item_id = ?").bind(ver, bookId, itemId));
+          : db.prepare("UPDATE book_items SET data = json_set(data, '$.hp', 1, '$.pf', ?, '$.pv', ?) WHERE book_id = ? AND item_id = ?").bind(fmt, ver, bookId, itemId));
       } else if (kind === 'expl') {
         st.push(db.prepare("INSERT INTO settings (k, v) VALUES (?, json_object(?, json_object('f', ?, 'v', ?))) ON CONFLICT(k) DO UPDATE SET v = json_set(v, ?, json_object('f', ?, 'v', ?))").bind('xov:' + bookId, itemId, fmt, ver, '$."' + itemId + '"', fmt, ver));
       }

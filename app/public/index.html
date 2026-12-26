@@ -451,19 +451,21 @@
     // 서버에 저장된 문제·해설 파일 주소. 다시 올리면 pv·ev(문제·해설을 올린 시각)가 바뀌어 주소가 달라지므로 오프라인 저장본도 새것으로 받습니다.
     const srvFileUrl = (bookId, type, itemId, it) => { const v = it && (type === 'expl' ? it.ev : it.pv); return `/api/img/${encodeURIComponent(bookId)}/${type}/${encodeURIComponent(itemId)}${v ? '?v=' + encodeURIComponent(v) : ''}`; };
     const isExplPdf = (it) => !!(it && it.has_expl && it.ef === 'pdf');
+    const isProbPdf = (it) => !!(it && it.has_prob && it.pf === 'pdf');
     async function getImageUrl(bookId, type, itemId) {
       const hb = HOSTED_BOOKS.find(b => b.id === bookId);
       if (type === 'expl') {
         let it0 = null;
         try { it0 = await lookupItem(bookId, itemId); } catch (_) {}
-        // PDF 해설: 브라우저에서 그림 한 장으로 그려 기존 이미지 해설과 똑같이 씁니다 (질문 이미지·오답노트 PNG·공유 카드 등).
-        if (isExplPdf(it0)) { try { return (await pdfExplLayout(bookId, itemId)).url; } catch (_) { return null; } }
+        // PDF 해설(문제도 같음): 브라우저에서 그림 한 장으로 그려 기존 이미지 해설과 똑같이 씁니다 (질문 이미지·오답노트 PNG·공유 카드 등).
+        if (isExplPdf(it0)) { try { return (await pdfLayout(bookId, itemId)).url; } catch (_) { return null; } }
         if (hb && it0 && it0.xo) return srvFileUrl(bookId, type, itemId, it0);
       }
       if (!hb) {
         let it = null;
         try { it = await lookupItem(bookId, itemId); } catch (_) {}
         if (!it || !(type === 'prob' ? it.has_prob : it.has_expl)) return null;
+        if (type === 'prob' && isProbPdf(it)) { try { return (await pdfLayout(bookId, itemId, 'prob')).url; } catch (_) { return null; } }
         return srvFileUrl(bookId, type, itemId, it);
       }
       const key = `${bookId}/${type}/${itemId}`;
@@ -497,30 +499,30 @@
     }
 
     /*************************************************************************
-     * PDF 해설 (pdf.js — 서버는 파일만 보관하고, 그리기·글자 추출은 브라우저에서)
+     * PDF 문제·해설 (pdf.js — 서버는 파일만 보관하고, 그리기·글자 추출은 브라우저에서)
      *  - 모든 쪽을 세로로 이어 붙인 그림 한 장(url)과, 줄 목록(lines)·스텝 목록(steps)을 만듭니다.
      *  - 좌표는 모두 그 그림 기준 0~1 비율이라 기존 네모 형광펜 그리기 코드에 그대로 넘길 수 있습니다.
      *  - 줄 형광펜 저장 형식: { t:'line', page(1부터), line(그 쪽의 0부터 줄 번호), c:'y'|'p'|'s', tx:'그 줄 앞 40자' }
      *************************************************************************/
     let PDF_MAX_BYTES = 1800000;        // 파일 1개 한도. 서버가 알려 준 값(fileMax)으로 바뀝니다: D1 1.8MB, R2 5MB
-    const PDF_MAX_PAGES = 12;           // 해설 한 문항에 그리는 최대 쪽 수
+    const PDF_MAX_PAGES = 12;           // 한 문항에 그리는 최대 쪽 수
     const PDF_MAX_AREA = 16000000;      // 이어 붙인 그림 최대 픽셀 수 (아이폰·아이패드 캔버스 한도 안쪽)
-    const PDFX = new Map();             // `${book}/${item}` -> Promise<layout>
+    const PDFX = new Map();             // `${book}/${prob|expl}/${item}` -> Promise<layout>
     let _pdfjs = null;
     function pdfLib() {
       if (!_pdfjs) _pdfjs = import('/pdfjs/pdf.min.mjs').then(m => { m.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs'; return m; }).catch(e => { _pdfjs = null; throw e; });
       return _pdfjs;
     }
-    function pdfExplLayout(bookId, itemId) {
-      const key = bookId + '/' + itemId;
-      if (!PDFX.has(key)) PDFX.set(key, buildPdfExpl(bookId, itemId).catch(e => { PDFX.delete(key); throw e; }));
+    function pdfLayout(bookId, itemId, type = 'expl') {
+      const key = bookId + '/' + type + '/' + itemId;
+      if (!PDFX.has(key)) PDFX.set(key, buildPdf(bookId, itemId, type).catch(e => { PDFX.delete(key); throw e; }));
       return PDFX.get(key);
     }
     // 스텝 머리글: "Step 1", "STEP 2", "스텝3", "[1단계]", "①", "❶" 등으로 시작하는 줄
     const STEP_HEAD_RE = /^\s*(?:[\[\(<【]?\s*(?:step|스텝)\s*[.:#-]?\s*\d{1,2}|STEP\b|[\[\(<【]?\s*\d{1,2}\s*단계|[①-⑳❶-❿➀-➉➊-➓])/i;
-    async function buildPdfExpl(bookId, itemId) {
+    async function buildPdf(bookId, itemId, type) {
       let it = null; try { it = await lookupItem(bookId, itemId); } catch (_) {}
-      const res = await fetch(srvFileUrl(bookId, 'expl', itemId, it), { credentials: 'same-origin' });
+      const res = await fetch(srvFileUrl(bookId, type, itemId, it), { credentials: 'same-origin' });
       if (!res.ok) throw new Error('PDF를 불러오지 못했습니다. (' + res.status + ')');
       const data = new Uint8Array(await res.arrayBuffer());
       const lib = await pdfLib();
@@ -642,12 +644,12 @@
     async function explBoxesFor(bookId, itemId, list) {
       list = Array.isArray(list) ? list : [];
       if (!list.some(isLineHl)) return list;
-      let lay = null; try { lay = await pdfExplLayout(bookId, itemId); } catch (_) {}
+      let lay = null; try { lay = await pdfLayout(bookId, itemId); } catch (_) {}
       return list.map(b => isLineHl(b) ? (lay ? lineHlBox(lay, b) : null) : b).filter(Boolean);
     }
     async function explLineTexts(bookId, itemId, list) {   // 선생님 화면: 칠한 줄의 글자
       const ls = (list || []).filter(isLineHl); if (!ls.length) return [];
-      let lay = null; try { lay = await pdfExplLayout(bookId, itemId); } catch (_) {}
+      let lay = null; try { lay = await pdfLayout(bookId, itemId); } catch (_) {}
       return ls.map(b => { const L = lay ? findPdfLine(lay, b) : null; return { c: b.c, page: b.page, tx: L ? L.tx : (b.tx || '') }; });
     }
 
@@ -1125,7 +1127,7 @@
       if (hb) return loadHostedItems(hb);
       if (BOOK_ITEMS[bookId]) return BOOK_ITEMS[bookId];
       const rows = await api('GET', `/api/books/${encodeURIComponent(bookId)}/items`);
-      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: String(o.answer ?? ''), answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
+      BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: String(o.answer ?? ''), answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pf: o.pf === 'pdf' ? 'pdf' : '', pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
       return BOOK_ITEMS[bookId];
     }
     async function lookupItem(bookId, itemId) {
@@ -2839,7 +2841,7 @@
       // PDF 해설: 글자 정보가 있으면 줄 형광펜, 글자가 없는(스캔) PDF는 그림처럼 네모 형광펜
       const explPdf = isExplPdf(item);
       let pdfLay = null;
-      if (explPdf && explUrl) { try { pdfLay = await pdfExplLayout(prefs.bookId, item.id); } catch (_) {} }
+      if (explPdf && explUrl) { try { pdfLay = await pdfLayout(prefs.bookId, item.id); } catch (_) {} }
       if (currentRoute !== route || !currentUser) return;   // 기다리는 사이 다른 화면으로 옮겼으면 그리지 않는다
       if (hlHistoryKey !== draftKey(item.id)) { hlHistory = []; hlHistoryKey = draftKey(item.id); }
       DETAIL_PDF = pdfLay && pdfLay.lines.length ? { key: prefs.bookId + '/' + item.id, lay: pdfLay } : null;
@@ -2894,7 +2896,7 @@
                 <img src="${probUrl}" class="w-full h-auto block pointer-events-none" draggable="false" />
                 <div class="hl-layer ${hlEnabled ? '' : 'disabled'} ${prefs.penMode === 'eraser' ? 'hl-eraser-mode' : ''}" id="layer-prob"></div>
               </div>
-            ` : `<div class="p-8 text-center text-sm text-gray-400">문제 이미지가 등록되지 않았습니다.</div>`}
+            ` : `<div class="p-8 text-center text-sm text-gray-400">${isProbPdf(item) ? 'PDF 문제를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 열어 주세요.' : '문제 이미지가 등록되지 않았습니다.'}</div>`}
           </div>
 
           <!-- Answer Collapsible -->
@@ -3986,7 +3988,7 @@
                 <option value="seq">전권 일련번호</option>
               </select>
               <label class="text-xs text-gray-600">문항 목록 (.jsonl / .csv)<input id="bk-list" type="file" accept=".jsonl,.json,.csv" class="block mt-1 text-xs" /></label>
-              <label class="text-xs text-gray-600">문제 이미지 (prob.zip)<input id="bk-prob" type="file" accept=".zip" class="block mt-1 text-xs" /></label>
+              <label class="text-xs text-gray-600">문제 (prob.zip · 이미지와 PDF 섞어도 됨)<input id="bk-prob" type="file" accept=".zip" class="block mt-1 text-xs" /></label>
               <label class="text-xs text-gray-600">해설 (img.zip · 이미지와 PDF 섞어도 됨)<input id="bk-expl" type="file" accept=".zip" class="block mt-1 text-xs" /></label>
               <div class="md:col-span-3 flex items-center gap-3">
                 <button type="submit" id="bk-submit" class="px-5 py-2.5 rounded-xl bg-brand-600 text-white text-sm font-bold">업로드 및 등록</button>
@@ -3994,11 +3996,12 @@
               </div>
             </form>
             <p class="text-xs text-gray-500">업로드한 교재는 서버에 저장되어 모든 학생에게 바로 보입니다. 파일 이름을 <b>문항ID</b>로 맞추면 연결됩니다 (예: A001.jpg, A001.pdf). 1.8MB를 넘는 이미지는 자동으로 줄여 올리고, <b>PDF는 줄일 수 없으니 한 파일 <span id="bk-filemax">${mb(PDF_MAX_BYTES)}</span> 이하</b>로 만들어 주세요. 업로드가 끝날 때까지 이 화면을 닫지 마세요.</p>
+            <p class="text-xs text-gray-500"><b>문제를 PDF로 올리면</b> 이미지로 올린 문제와 똑같이 보이고, 형광펜·필기·질문·오답노트도 그대로 쓸 수 있습니다. 문제 PDF도 문항마다 한 파일(그 문제만)로 만들어 주세요.</p>
             <p class="text-xs text-gray-500"><b>해설을 PDF로 올리면</b> 학생 화면에서 글자를 고를 수 있고, 형광펜을 한 줄씩 눌러 칠합니다. 해설 PDF는 문항마다 한 파일(그 문항 해설만)로 만들고, "Step 1", "STEP 2", "①"처럼 줄 첫머리에 단계를 적으면 단계별로 나뉘어 보입니다. 글자 없이 사진만 들어 있는 PDF는 이미지처럼 네모 형광펜으로 칠합니다.</p>
           </div>
           <div class="bg-white rounded-2xl p-5 card-shadow space-y-2">
             <h2 class="text-base font-bold mb-1">등록된 교재 (${allBooks.length})</h2>
-            <p class="text-xs text-gray-500 mb-2"><b>해설 올리기</b>는 이미 등록된 교재에 해설을 더하거나 바꿉니다. 해설 PDF·이미지 여러 개를 zip 하나로 묶어 한 번에 올릴 수 있고, 같은 문항 해설이 이미 있으면 새 파일로 바뀝니다 (학생 형광펜은 남지만 위치가 맞지 않을 수 있습니다).</p>
+            <p class="text-xs text-gray-500 mb-2"><b>문제 올리기 · 해설 올리기</b>는 이미 등록된 교재에 문제나 해설을 더하거나 바꿉니다. PDF·이미지 여러 개를 zip 하나로 묶어 한 번에 올릴 수 있고, 같은 문항 파일이 이미 있으면 새 파일로 바뀝니다 (학생 형광펜은 남지만 위치가 맞지 않을 수 있습니다).</p>
             <p class="text-xs text-gray-500 mb-2"><b>정답 올리기</b>는 문항 이미지와 학생 기록은 그대로 두고 빠른 정답만 넣거나 바꿉니다. 문항 목록과 같은 형식(jsonl·csv)이며 문항 ID와 정답(<code>id</code>, <code>answer</code>)만 있으면 됩니다. 정답이 빈 줄은 건너뜁니다.</p>
             <p class="text-xs text-gray-500 mb-2"><b>숨기기</b>는 학생 화면에서만 빼고 학생 기록은 그대로 두며, 언제든 복원할 수 있습니다. <b>삭제</b>는 이 교재에 대한 학생들의 형광펜·오답노트·질문까지 지우며 되돌릴 수 없습니다. "업로드" 교재는 서버에서 완전히 지워지고, "기본 포함" 교재는 사이트 파일이 남아 있어 목록에서만 치워집니다.</p>
             ${allBooks.map(b => `
@@ -4007,8 +4010,8 @@
                   <div class="font-bold text-sm">${escapeHtml(b.title)} <span class="text-xs text-gray-400">(${escapeHtml(b.id)})</span> <span class="text-[11px] px-1.5 py-0.5 rounded ${b.hosted ? 'bg-sky-100 text-sky-700' : 'bg-emerald-100 text-emerald-700'}">${b.hosted ? '기본 포함' : '업로드'}</span>${HIDDEN.has(b.id) ? ' <span class="text-[11px] px-1.5 py-0.5 rounded bg-gray-200 text-gray-600">숨김</span>' : ''}</div>
                   <div class="text-xs text-gray-500">문항 ${b.count || 0}개 · 대단원 ${(b.units || []).length}개</div>
                 </div>
-                <div class="flex flex-wrap justify-end items-center gap-1.5 shrink-0">
-                  <label class="px-3 py-1.5 rounded-lg bg-sky-100 text-sky-800 text-xs font-bold cursor-pointer" title="문항ID.pdf / 문항ID.jpg 파일이나, 그 파일들을 묶은 zip을 고르세요">해설 올리기<input type="file" data-bk-expl="${escapeHtml(b.id)}" accept=".zip,.pdf,.jpg,.jpeg,.png,.webp" multiple class="hidden" /></label>
+                <div class="flex flex-wrap justify-end items-center gap-1.5">
+                  ${(b.hosted ? ['expl'] : ['prob', 'expl']).map(k => `<label class="px-3 py-1.5 rounded-lg bg-sky-100 text-sky-800 text-xs font-bold cursor-pointer" title="문항ID.pdf / 문항ID.jpg 파일이나, 그 파일들을 묶은 zip을 고르세요">${BK_KIND[k]} 올리기<input type="file" data-bk-${k}="${escapeHtml(b.id)}" accept=".zip,.pdf,.jpg,.jpeg,.png,.webp" multiple class="hidden" /></label>`).join('')}
                   ${b.hosted ? '' : `<label class="px-3 py-1.5 rounded-lg bg-emerald-100 text-emerald-800 text-xs font-bold cursor-pointer" title="문항 ID(id)와 정답(answer)이 든 jsonl 또는 csv 파일을 고르세요">정답 올리기<input type="file" data-bk-ans="${escapeHtml(b.id)}" accept=".jsonl,.csv,.json,.txt" class="hidden" /></label>`}
                   ${HIDDEN.has(b.id)
                     ? `<button type="button" data-bk-hosted="${escapeHtml(b.id)}" data-mode="show" class="px-3 py-1.5 rounded-lg bg-brand-50 text-brand-700 text-xs font-bold">복원</button>`
@@ -4143,15 +4146,14 @@
     // 고른 파일(zip 여러 개 · PDF · 이미지)을 문항에 맞춰 올릴 목록으로 정리. 같은 문항에 이미지와 PDF가 함께 있으면 PDF를 씁니다.
     async function matchBookFiles(entries, items, kind) {
       const byId = new Map(items.map(i => [String(i.id), i])), byUp = new Map(items.map(i => [String(i.id).toUpperCase(), i]));
-      const pick = new Map(), unmatched = [], skippedPdf = [];
+      const pick = new Map(), unmatched = [];
       for (const e of entries) {
-        if (e.pdf && kind !== 'expl') { skippedPdf.push(e.name); continue; }
         const it = byId.get(e.id) || byUp.get(e.id.toUpperCase());
         if (!it) { unmatched.push(e.name); continue; }
         const prev = pick.get(it.id);
         if (!prev || (e.pdf && !prev.pdf)) pick.set(it.id, { ...e, id: String(it.id), kind });
       }
-      return { jobs: [...pick.values()], unmatched, skippedPdf };
+      return { jobs: [...pick.values()], unmatched };
     }
     // 서버에 한 파일씩 올림 (동시에 4개). 실패한 파일 이름과 까닭을 돌려줍니다.
     async function uploadBookFiles(bookId, jobs, onProg) {
@@ -4211,7 +4213,7 @@
         d1: u.r2 ? `${lim} 기준과 관계없이 D1에 저장합니다. 1.8MB를 넘는 PDF만 R2로 갑니다. D1이 가득 차면 학생 기록도 저장되지 않으니 남은 공간을 확인하세요.` : 'R2가 비활성화되어 있어 D1에만 저장합니다.',
         r2: '모든 교재 파일을 R2에 저장합니다.' };
       if (box) {
-        const draw = () => { const cur = bkStore(); box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-1"><span class="text-xs font-bold text-gray-600">새로 올리는 교재 파일</span>${Object.entries(BK_STORES).map(([k, l]) => { const off = !u.r2 && k !== 'd1'; return `<button type="button" data-bk-store="${k}" aria-pressed="${cur === k}" ${off ? 'disabled style="opacity:.45;cursor:not-allowed"' : ''} class="px-3 py-1.5 rounded-lg text-xs font-bold border ${cur === k ? 'bg-brand-600 text-white border-brand-600' : 'bg-gray-50 text-gray-600 border-gray-200'}">${l}</button>`; }).join('')}</div>` + note(why[cur] + ' 새 교재 등록과 해설 올리기에 모두 적용되며, 이미 올린 교재는 그대로 둡니다.');
+        const draw = () => { const cur = bkStore(); box.innerHTML = `<div class="flex flex-wrap items-center gap-2 mb-1"><span class="text-xs font-bold text-gray-600">새로 올리는 교재 파일</span>${Object.entries(BK_STORES).map(([k, l]) => { const off = !u.r2 && k !== 'd1'; return `<button type="button" data-bk-store="${k}" aria-pressed="${cur === k}" ${off ? 'disabled style="opacity:.45;cursor:not-allowed"' : ''} class="px-3 py-1.5 rounded-lg text-xs font-bold border ${cur === k ? 'bg-brand-600 text-white border-brand-600' : 'bg-gray-50 text-gray-600 border-gray-200'}">${l}</button>`; }).join('')}</div>` + note(why[cur] + ' 새 교재 등록과 문제·해설 올리기에 모두 적용되며, 이미 올린 교재는 그대로 둡니다.');
           box.querySelectorAll('[data-bk-store]').forEach(b => b.onclick = () => { try { localStorage.setItem('pk_bkstore', b.dataset.bkStore); } catch (_) {} draw(); }); };
         draw();
       }
@@ -4226,7 +4228,8 @@
       const need = jobs.reduce((a, j) => a + Math.min(PDF_MAX_BYTES, j.f.size || (j.f._data && j.f._data.uncompressedSize) || 0), 0), left = (x, lim) => Math.max(0, lim - x.bytes), st = bkStore(), free = st === 'd1' ? left(all, all.limit) : (st === 'auto' ? left(all, all.bookLimit) : 0) + left(all.r2, all.r2.limit);
       return need > free ? `${st === 'auto' ? '서버' : st.toUpperCase()} 저장 공간이 부족할 수 있습니다. 올릴 파일은 약 ${mb(need)}, 남은 공간은 약 ${mb(free)}입니다. 공간이 차면 업로드가 중간에 멈춥니다.` : '';
     }
-    const BK_EXPL_MSG = {};   // 교재 목록 옆 "해설 올리기" 결과 안내 (화면을 다시 그려도 남김)
+    const BK_KIND = { prob: '문제', expl: '해설' };
+    const BK_EXPL_MSG = {};   // 교재 목록 옆 "문제·해설 올리기" 결과 안내 (화면을 다시 그려도 남김)
     const failText = (failed) => failed.slice(0, 8).map(x => x.name + (x.reason ? ` (${x.reason})` : '')).join(', ') + (failed.length > 8 ? ` 외 ${failed.length - 8}개` : '');
     async function shrinkImage(blob, maxBytes) {
       if (blob.size <= maxBytes) return blob;
@@ -4379,10 +4382,10 @@
               return { id, ord: idx + 1, unit, kind, no: Number(o.no || o.number || idx + 1), source: o.source || '', points: o.points || '', answer, answer_raw: o.answer_raw || '', is_choice: /^[①-⑤]$/.test(answer) || rowChoice(o), pn: String(o.problem_norm || o.pn || '').slice(0, 2500), en: String(o.expl_norm || o.en || '').slice(0, 2500), hp: 0, he: 0 };
             });
             const jobs = [], selfN = items.filter(i => gradeKey(i).m === 'self').length;
-            let unmatchedN = 0, pdfN = 0;
+            let unmatchedN = 0;
             if (probFile) { const r = await matchBookFiles(await zipImages(probFile), items, 'prob'); jobs.push(...r.jobs); unmatchedN += r.unmatched.length; }
             if (explFile) { const r = await matchBookFiles(await zipImages(explFile), items, 'expl'); jobs.push(...r.jobs); unmatchedN += r.unmatched.length; }
-            pdfN = jobs.filter(j => j.kind === 'expl' && j.pdf).length;   // 문제·해설 있음 표시(hp·he)는 파일이 실제로 저장될 때 서버가 적습니다.
+            const pdfText = Object.keys(BK_KIND).map(k => [k, jobs.filter(j => j.kind === k && j.pdf).length]).filter(x => x[1]).map(([k, n]) => `, 그중 PDF ${BK_KIND[k]} ${n}개`).join('');   // 문제·해설 있음 표시(hp·he)는 파일이 실제로 저장될 때 서버가 적습니다.
             const warn = await spaceWarning(jobs);
             if (warn && !(await showConfirmModal({ title: '저장 공간 부족', message: warn, confirmText: '그래도 올리기' }))) { prog.textContent = '업로드를 취소했습니다.'; btn.disabled = false; return; }
             delete BK_EXPL_MSG[bookId];
@@ -4396,7 +4399,7 @@
             const fl = await uploadBookFiles(bookId, jobs, (d, n, f) => { prog.textContent = `파일 업로드 ${d}/${n}${f ? ` (실패 ${f})` : ''}`; });
             delete BOOK_ITEMS[bookId];
             await loadAppData();
-            prog.textContent = (fl.halt ? failSummary(fl) : fl.length ? `완료 (파일 ${fl.length}개 실패: ${failText(fl)} — 실패한 해설은 교재 목록의 "해설 올리기"로 다시 올릴 수 있습니다)` : `완료! (파일 ${jobs.length}개${pdfN ? `, 그중 PDF 해설 ${pdfN}개` : ''}${fl.where ? ` · 저장 위치 ${fl.where}` : ''})`) + (unmatchedN ? ` · 문항 ID와 이름이 맞지 않아 건너뛴 파일 ${unmatchedN}개` : '') + (selfN ? ` · 자동 채점할 정답(객관식 번호·정수)이 없는 문항 ${selfN}개는 직접 채점으로 처리됩니다.` : '');
+            prog.textContent = (fl.halt ? failSummary(fl) : fl.length ? `완료 (파일 ${fl.length}개 실패: ${failText(fl)} — 실패한 파일은 교재 목록의 "문제 올리기"·"해설 올리기"로 다시 올릴 수 있습니다)` : `완료! (파일 ${jobs.length}개${pdfText}${fl.where ? ` · 저장 위치 ${fl.where}` : ''})`) + (unmatchedN ? ` · 문항 ID와 이름이 맞지 않아 건너뛴 파일 ${unmatchedN}개` : '') + (selfN ? ` · 자동 채점할 정답(객관식 번호·정수)이 없는 문항 ${selfN}개는 직접 채점으로 처리됩니다.` : '');
             if (fl.length) BK_EXPL_MSG[bookId] = prog.textContent;   // 화면을 다시 그려도 교재 옆에 남깁니다.
             showToast(fl.halt ? '업로드가 중간에 멈췄습니다. 교재 목록의 안내를 확인하세요.' : fl.length ? `교재를 등록했지만 파일 ${fl.length}개가 실패했습니다.` : '교재 등록이 완료되었습니다.', !!fl.length);
             render();
@@ -4408,8 +4411,8 @@
           }
         };
 
-        document.querySelectorAll('[data-bk-expl]').forEach(inp => inp.onchange = async () => {
-          const bookId = inp.dataset.bkExpl, files = [...inp.files]; inp.value = '';
+        document.querySelectorAll('[data-bk-prob],[data-bk-expl]').forEach(inp => inp.onchange = async () => {
+          const kind = inp.dataset.bkProb ? 'prob' : 'expl', name = BK_KIND[kind], bookId = inp.dataset.bkProb || inp.dataset.bkExpl, files = [...inp.files]; inp.value = '';
           const prog = document.querySelector(`[data-bk-expl-prog="${CSS.escape(bookId)}"]`);
           const say = (t) => { BK_EXPL_MSG[bookId] = t; const el = document.querySelector(`[data-bk-expl-prog="${CSS.escape(bookId)}"]`) || prog; if (el) el.textContent = t; };
           if (!files.length) return;
@@ -4421,22 +4424,22 @@
               else if (BOOK_FILE_RE.test(f.name)) entries.push(fileEntry(f.name, f));
             }
             const items = await getBookItems(bookId);
-            const { jobs, unmatched } = await matchBookFiles(entries, items, 'expl');
+            const { jobs, unmatched } = await matchBookFiles(entries, items, kind);
             say('');
             if (!jobs.length) { say(entries.length ? `파일 이름이 문항 ID와 맞지 않습니다 (예: ${unmatched[0] || ''}). 이름을 A001.pdf 처럼 바꿔 주세요.` : ''); showToast(entries.length ? '파일 이름이 문항 ID와 맞지 않습니다. 예: A001.pdf' : '이미지(jpg·png·webp)나 PDF 파일이 없습니다.', true); return; }
             const warn = await spaceWarning(jobs);   // 파일 1개 한도(PDF_MAX_BYTES)도 여기서 새로 받습니다.
-            const nPdf = jobs.filter(j => j.pdf).length, have = jobs.filter(j => (items.find(i => String(i.id) === j.id) || {}).has_expl).length;
+            const nPdf = jobs.filter(j => j.pdf).length, have = jobs.filter(j => (items.find(i => String(i.id) === j.id) || {})['has_' + kind]).length;
             const big = jobs.filter(j => j.pdf && (j.f.size || (j.f._data && j.f._data.uncompressedSize) || 0) > PDF_MAX_BYTES).length;
-            const ok = await showConfirmModal({ title: '해설 올리기', message: `${bookTitleOf(bookId)}에 해설 ${jobs.length}개를 올립니다. (PDF ${nPdf}개 · 이미지 ${jobs.length - nPdf}개 · 저장 위치 ${bkStoreText()})${have ? ` 이 중 ${have}개는 이미 있는 해설을 새 파일로 바꿉니다.` : ''}${unmatched.length ? ` 문항 ID와 이름이 맞지 않는 파일 ${unmatched.length}개는 건너뜁니다.` : ''}${big ? ` ${mb(PDF_MAX_BYTES)}가 넘는 PDF ${big}개는 올라가지 않습니다.` : ''}${warn ? '\n\n' + warn : ''}`, confirmText: '올리기' });
+            const ok = await showConfirmModal({ title: `${name} 올리기`, message: `${bookTitleOf(bookId)}에 ${name} ${jobs.length}개를 올립니다. (PDF ${nPdf}개 · 이미지 ${jobs.length - nPdf}개 · 저장 위치 ${bkStoreText()})${have ? ` 이 중 ${have}개는 이미 있는 ${name} 파일을 새 파일로 바꿉니다.` : ''}${unmatched.length ? ` 문항 ID와 이름이 맞지 않는 파일 ${unmatched.length}개는 건너뜁니다.` : ''}${big ? ` ${mb(PDF_MAX_BYTES)}가 넘는 PDF ${big}개는 올라가지 않습니다.` : ''}${warn ? '\n\n' + warn : ''}`, confirmText: '올리기' });
             if (!ok) return;
             const fl = await uploadBookFiles(bookId, jobs, (d, n, f) => say(`올리는 중 ${d}/${n}${f ? ` (실패 ${f})` : ''}`));
             delete BOOK_ITEMS[bookId]; delete HOSTED_ITEMS[bookId]; delete BOOK_MAPS[bookId]; clearImageCacheForBook(bookId);
             BK_EXPL_MSG[bookId] = fl.length ? failSummary(fl) : `완료 (${jobs.length}개${fl.where ? ` · 저장 위치 ${fl.where}` : ''})`;
             await loadAppData();
             await render();
-            const msg = fl.length ? `해설 ${fl.ok}개 완료, ${fl.lost}개 실패 (교재 목록의 안내 참고)` : `해설 ${jobs.length}개를 올렸습니다.`;
+            const msg = fl.length ? `${name} ${fl.ok}개 완료, ${fl.lost}개 실패 (교재 목록의 안내 참고)` : `${name} ${jobs.length}개를 올렸습니다.`;
             showToast(msg, !!fl.length);
-          } catch (e) { say(''); showToast('해설을 올리지 못했습니다. ' + (e.message || ''), true); }
+          } catch (e) { say(''); showToast(`${name} 파일을 올리지 못했습니다. ` + (e.message || ''), true); }
         });
         document.querySelectorAll('[data-bk-ans]').forEach(inp => inp.onchange = async () => {
           const bookId = inp.dataset.bkAns, file = inp.files[0]; inp.value = '';
