@@ -1,7 +1,7 @@
 // 핀셋질문 API (Cloudflare Pages Functions + D1)
 const enc = new TextEncoder();
 const hex = (buf) => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-const unhex = (h) => Uint8Array.from(h.match(/../g).map(x => parseInt(x, 16)));
+const unhex = (h) => { if (Uint8Array.fromHex) return Uint8Array.fromHex(h); const d = (c) => (c & 15) + (c > 64 ? 9 : 0), b = new Uint8Array(h.length / 2); for (let i = 0; i < b.length; i++) b[i] = d(h.charCodeAt(i * 2)) << 4 | d(h.charCodeAt(i * 2 + 1)); return b; };
 const J = (o, status = 200, headers = {}) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers } });
 const ERR = (status, msg) => J({ error: msg }, status);
 
@@ -57,6 +57,8 @@ const d1BookLimit = (env) => (Number(env.D1_BOOK_MB) || D1_BOOK_MB) * 1e6;
 const fileMax = (env) => (env.FILES ? R2_FILE_MAX_BYTES : BOOK_FILE_MAX_BYTES);
 const r2Limit = (env) => (Number(env.R2_LIMIT_MB) || R2_LIMIT_MB) * 1e6;
 const r2Key = (book, kind, item) => `${book}/${kind}/${item}`;
+// 오프라인 저장용 묶음(POST /api/imgs/<교재>): 무료 플랜의 계산 시간(요청당 10ms)과 D1 한 칸 한도(글자로 바꾸면 2배)에 맞춘 크기
+const BUNDLE_FILES = 20, BUNDLE_BYTES = 3e6, BUNDLE_D1_FILE = 900000;
 const R2_OFF = () => J({ error: '파일 저장소(R2)가 사이트에 연결되어 있지 않습니다. 설치 프로그램에서 사이트를 다시 업데이트해 주세요.', code: 'r2_off' }, 503);
 // 문제·해설은 이미지(jpg/png/webp) 또는 PDF. PDF는 서버에서 열어 보지 않고 그대로 저장하며, 화면 그리기·글자 추출은 브라우저(pdf.js)가 합니다.
 const isPdf = (buf) => { const b = new Uint8Array(buf, 0, Math.min(1024, buf.byteLength)); for (let i = 0; i + 4 < b.length; i++) if (b[i] === 0x25 && b[i + 1] === 0x50 && b[i + 2] === 0x44 && b[i + 3] === 0x46 && b[i + 4] === 0x2d) return true; return false; };
@@ -218,6 +220,36 @@ async function handle({ request, env }) {
     if (!r) return new Response('not found', { status: 404 });
     const bytes = r.data instanceof ArrayBuffer ? new Uint8Array(r.data) : Uint8Array.from(r.data);
     return new Response(bytes, { headers: { 'content-type': r.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' } });
+  }
+
+  // 문제·해설 여러 개를 한 번에 보냅니다. 응답 = [목록 길이 4바이트][목록 JSON][파일을 차례로 이어 붙인 것]
+  // 목록: files [순번, 형식, 크기], more = 이번 묶음에 자리가 없어 다음에 받을 순번. 둘 다에 없는 파일은 /api/img 로 하나씩 받습니다.
+  if (p[0] === 'imgs' && p.length === 2 && m === 'POST') {
+    const b = await body(request);
+    const want = (Array.isArray(b.files) ? b.files : []).slice(0, BUNDLE_FILES).map(x => [String(x && x[0]), String(x && x[1])]);
+    const from = (t) => `FROM json_each(?2) j CROSS JOIN ${t} f ON f.book_id = ?1 AND f.kind = json_extract(j.value, '$[0]') AND f.item_id = json_extract(j.value, '$[1]')`;
+    const q = (sql, list) => db.prepare(sql).bind(p[1], JSON.stringify(list));
+    const [r2, d1] = await db.batch([q('SELECT j.key AS n, f.type, f.bytes ' + from('r2_files'), want), q('SELECT j.key AS n, f.type, length(f.data) AS bytes ' + from('images'), want)]);
+    const at = new Map(d1.results.map(x => [x.n, x]));
+    for (const x of r2.results) at.set(x.n, { ...x, r2: 1 });
+    const pick = [], more = [];
+    let sum = 0;
+    for (let n = 0; n < want.length; n++) {
+      const f = at.get(n);
+      if (!f || f.bytes > (f.r2 ? BUNDLE_BYTES : BUNDLE_D1_FILE) || (f.r2 && !env.FILES)) continue;
+      if (sum + f.bytes > BUNDLE_BYTES) more.push(n); else { sum += f.bytes; pick.push(f); }
+    }
+    const inDb = pick.filter(f => !f.r2);
+    await Promise.all([
+      inDb.length ? q('SELECT j.key AS n, hex(f.data) AS h ' + from('images'), inDb.map(f => want[f.n])).all().then(r => r.results.forEach(x => { inDb[x.n].buf = unhex(x.h); })) : null,
+      ...pick.filter(f => f.r2).map(async (f) => { const o = await env.FILES.get(r2Key(p[1], ...want[f.n])); if (o) f.buf = new Uint8Array(await o.arrayBuffer()); }),
+    ]);
+    const got = pick.filter(f => f.buf), head = new TextEncoder().encode(JSON.stringify({ files: got.map(f => [f.n, f.type, f.buf.length]), more }));
+    const out = new Uint8Array(4 + head.length + got.reduce((s, f) => s + f.buf.length, 0));
+    new DataView(out.buffer).setUint32(0, head.length); out.set(head, 4);
+    let o = 4 + head.length;
+    for (const f of got) { out.set(f.buf, o); o += f.buf.length; }
+    return new Response(out, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } });
   }
 
   // ---- state (own)

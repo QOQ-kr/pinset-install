@@ -299,13 +299,14 @@
       const container = document.getElementById('toast-container');
       if (!container) return;
       const el = document.createElement('div');
-      el.className = `toast-enter px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg whitespace-nowrap ${
+      el.className = `toast-enter px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg ${
         isError ? 'bg-red-600 text-white' : 'bg-gray-900 text-white'
       }`;
+      el.style.cssText = 'width:max-content;max-width:calc(100vw - 2rem);word-break:keep-all';   // 긴 안내는 화면 안에서 줄을 바꿈
       el.textContent = msg;
       container.innerHTML = '';
       container.appendChild(el);
-      setTimeout(() => { if (el.parentNode) el.remove(); }, 2500);
+      setTimeout(() => { if (el.parentNode) el.remove(); }, Math.max(2500, el.textContent.length * 90));
     }
 
     function showConfirmModal({ title, message, confirmText = '확인', cancelText = '취소', danger = false }) {
@@ -834,10 +835,10 @@
         }
       } finally { _flushing = null; }
     }
-    window.addEventListener('online', () => { flushPending(); refreshStates(); });
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshStates(); });
+    window.addEventListener('online', () => { flushPending(); refreshStates(); offlineResume(); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshStates(); offlineAwake(); offlineResume(); } });
     // 와이파이가 그대로인 채 인터넷만 돌아오면 online 신호가 없으므로 1분마다 다시 해 본다
-    setInterval(() => { if (!currentUser || document.hidden) return; if (OFFLINE) refreshStates(); else if (loadJSON(pendKey(), []).length) flushPending(); }, 61000);
+    setInterval(() => { if (!currentUser || document.hidden) return; offlineResume(); if (OFFLINE) refreshStates(); else if (loadJSON(pendKey(), []).length) flushPending(); }, 61000);
     let _saves = 0, _loadedAt = 0;
     // 고친 시각. 불러온 기록보다 항상 커야 시계가 늦은 기기에서 고친 것도 저장된다.
     function touchState(st) { _saves++; st.updated = Math.max(Date.now(), (st.updated || 0) + 1); }
@@ -2443,7 +2444,7 @@
     /* ---- 오프라인 저장: 교재별로 골라서 받고 지웁니다 ---- */
     const OFF_CACHE = 'pinset-data-v1';   // sw.js 의 DATA 와 같은 이름
     const offAbs = (u) => new URL(u, location.origin + '/').href;
-    let offJob = null;                    // 저장 중: { bookId, done, total, stop }
+    let offJob = null;                    // 저장 중: { bookId, done, total, stop, … }
     const offBooks = () => [...HOSTED_BOOKS, ...CLOUD_BOOKS].filter(bookShown);
     // 한 교재를 오프라인으로 쓰는 데 필요한 주소. list = 문항 목록, files = 문제·해설 파일
     async function offlineUrls(b) {
@@ -2459,7 +2460,7 @@
       return { list: `/api/books/${encodeURIComponent(b.id)}/items`, files: [...files] };
     }
     const offlineHave = async () => new Set((await (await caches.open(OFF_CACHE)).keys()).map(r => r.url));
-    const offJobText = () => `저장 중 ${offJob.done}/${offJob.total} · 화면을 닫지 마세요.`;
+    const offJobText = () => `저장 중 ${offJob.done}/${offJob.total} · 끊겨도 자동으로 이어받습니다.`;
     async function updateOfflineStatus() {
       if (!document.getElementById('offline-card')) return;
       const show = (h) => { const el = document.getElementById('offline-card'); if (el) el.innerHTML = h; };
@@ -2479,6 +2480,7 @@
         const BLUE = 'bg-brand-600 text-white', GRAY = 'bg-white text-gray-600 border border-gray-200';
         show(`<div class="font-bold text-gray-700 text-xs">오프라인 저장</div>
           <div>저장한 교재는 인터넷 없이 볼 수 있습니다. 필요한 교재만 골라 저장하세요.</div>
+          <div class="font-bold text-amber-600" data-offline-cost>와이파이에서 저장하세요. 휴대폰 데이터로 받으면 요금제에 따라 데이터 요금이 나올 수 있습니다.</div>
           ${rows.map(({ b, done, total, all, err }) => {
             const busy = offJob && offJob.bookId === b.id;
             const text = busy ? offJobText() : err ? '문항 목록을 불러오지 못했습니다.' : all ? '저장됨' : done ? `일부만 저장됨 ${done}/${total}` : '저장 안 됨';
@@ -2492,63 +2494,108 @@
           }).join('')}`);
       } catch (_) { show(''); }
     }
-    async function fetchRetry(u, job) {
-      // 응답이 멈춘 요청이 몇 분씩 붙잡고 있지 않도록 제한 시간을 두고, 실패하면 자동으로 다시 시도합니다.
-      const base = window.OFFLINE_TIMEOUT_MS || 45000;
-      const cache = await caches.open(OFF_CACHE);
+    const OFF_JOB = 'pk_offjob';          // 끝나지 않은 저장(교재 ID). 앱이 꺼지거나 인터넷이 끊겨도 남아 자동으로 이어받습니다.
+    const IMG_URL_RE = /^\/api\/img\/[^/]+\/(prob|expl)\/([^/?]+)/;
+    // 응답을 끝까지 받습니다. 느려도 받고 있으면 기다리고, wait 동안 아무것도 오지 않으면 끊습니다.
+    async function fetchBlob(u, opts, wait) {
+      const ac = new AbortController(); let t = 0;
+      const arm = () => { clearTimeout(t); t = setTimeout(() => ac.abort(), wait); };
+      arm();
+      try {
+        const r = await fetch(u, { ...opts, signal: ac.signal });
+        if (!r.ok) return { status: r.status };
+        const parts = [], rd = r.body.getReader();
+        for (let x; !(x = await rd.read()).done;) { parts.push(x.value); arm(); }
+        return { status: r.status, type: r.headers.get('content-type') || '', blob: new Blob(parts) };
+      } finally { clearTimeout(t); }
+    }
+    async function offlineKeep(job, u, blob, type) {
+      const url = offAbs(u);
+      // 다시 올려 주소(?v=)가 바뀐 예전 파일은 지웁니다.
+      for (const old of job.old.get(new URL(url).pathname) || []) if (old !== url) await job.cache.delete(old);
+      await job.cache.put(url, new Response(blob, { headers: { 'content-type': type } }));
+      job.done++;
+    }
+    // urls 가 여러 개면 묶음으로 받습니다. 돌려주는 값: more(다시 묶을 것), ones(하나씩 받을 것), fail/auth/full/net(실패한 까닭)
+    async function offlineFetch(bookId, urls, job) {
+      const many = urls.length > 1, base = window.OFFLINE_TIMEOUT_MS || 20000;
+      let net = false;
       for (let a = 0; a < 4 && !job.stop; a++) {
-        const ac = new AbortController();
-        const t = setTimeout(() => ac.abort(), base * (a + 1));
         try {
-          const r = await fetch(u, { signal: ac.signal });
-          if (r.status === 401 || r.status === 403) return { ok: false, auth: true };
-          if (r.ok) {
-            const keep = r.clone();
-            await r.arrayBuffer();
-            // 서비스워커의 저장이 끝났는지는 알 수 없으므로 여기서 직접 저장합니다. 해설을 다시 올려 주소(?v=)가 바뀐 예전 파일은 지웁니다.
-            await cache.delete(offAbs(u), { ignoreSearch: true });
-            await cache.put(offAbs(u), keep);
-            return { ok: true };
+          const r = many
+            ? await fetchBlob('/api/imgs/' + encodeURIComponent(bookId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ files: urls.map(u => { const m = IMG_URL_RE.exec(u); return [m[1], decodeURIComponent(m[2])]; }) }) }, base * (a + 1))
+            : await fetchBlob(urls[0], {}, base * (a + 1));
+          net = false;
+          if (r.status === 401 || r.status === 403) return { auth: true };
+          if (r.blob && !many) { await offlineKeep(job, urls[0], r.blob, r.type); return {}; }
+          if (r.blob) {
+            const n = new DataView(await r.blob.slice(0, 4).arrayBuffer()).getUint32(0), head = JSON.parse(await r.blob.slice(4, 4 + n).text());
+            const left = new Set(urls.keys()); let o = 4 + n;
+            for (const [k, type, size] of head.files) { await offlineKeep(job, urls[k], r.blob.slice(o, o + size), type); o += size; left.delete(k); }
+            head.more.forEach(k => left.delete(k));
+            return { more: head.more.map(k => urls[k]), ones: [...left].map(k => urls[k]) };
           }
-        } catch (e) { if (e && e.name === 'QuotaExceededError') return { ok: false, full: true }; }
-        finally { clearTimeout(t); }
+          if (many) { job.badBundle++; return { ones: urls }; }   // 묶음을 만들지 못하는 서버 오류면 예전처럼 하나씩
+        } catch (e) { if (e && e.name === 'QuotaExceededError') return { full: true }; net = true; }
         await new Promise(res => setTimeout(res, 800 * (a + 1)));
       }
-      return { ok: false };
+      return net ? { net: true } : { fail: true };
     }
-    async function offlineSaveBook(bookId) {
+    // 저장하는 동안 화면이 꺼지지 않게 합니다(지원하지 않는 기기는 그냥 넘어감). 다른 앱에 다녀오면 풀리므로 돌아올 때 다시 겁니다.
+    async function offlineAwake() {
+      const job = offJob; if (!job || document.hidden) return;
+      try { const l = await navigator.wakeLock.request('screen'); if (offJob === job) job.lock = l; else l.release(); } catch (_) {}
+    }
+    // 끊겼던 저장을 이어받습니다. 휴대폰 데이터로 연결된 것을 알 수 있으면 요금이 나가지 않게 시작하지 않습니다.
+    let offTold = false;                  // 이어받기 안내는 앱을 열 때마다 한 번만
+    function offlineResume() {
+      const id = LS.get(OFF_JOB), c = navigator.connection;
+      if (!id || offJob || !currentUser || OFFLINE || document.hidden || !navigator.onLine || (c && c.type === 'cellular') || !offBooks().some(b => b.id === id)) return;
+      if (!offTold && !(c && c.type === 'wifi')) { offTold = true; showToast('오프라인 저장을 이어받습니다. 휴대폰 데이터라면 요금이 나올 수 있으니 홈에서 중지를 눌러 주세요.'); }
+      offlineSaveBook(id, true);
+    }
+    async function offlineSaveBook(bookId, auto) {
       const b = offBooks().find(x => x.id === bookId);
       if (offJob || !b) return;
       if (!navigator.onLine) return showToast('인터넷에 연결한 뒤 저장해 주세요.', true);
-      const job = offJob = { bookId, done: 0, total: 0, stop: false };
+      const job = offJob = { bookId, done: 0, total: 0, stop: false, badBundle: 0, old: new Map() };
+      LS.set(OFF_JOB, bookId); offlineAwake();
       let fail = 0, why = '', msg = '', bad = true;
       try {
         try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (_) {}
         const n = await offlineUrls(b), all = [n.list, ...n.files];
-        // 이미 저장된 것은 건너뛰어, 중간에 멈춰도 다시 누르면 이어서 받습니다.
+        // 이미 저장된 것은 건너뛰어, 중간에 멈춰도 이어서 받습니다.
         const have = await offlineHave();
+        for (const u of have) { const k = new URL(u).pathname; job.old.set(k, [...(job.old.get(k) || []), u]); }
         const need = all.filter(u => !have.has(offAbs(u)));
+        job.cache = await caches.open(OFF_CACHE);
         job.total = all.length; job.done = all.length - need.length;
         await updateOfflineStatus();
-        let next = 0;
+        const size = window.OFFLINE_BUNDLE || 20;   // 서버의 BUNDLE_FILES 이하
+        const imgs = need.filter(u => IMG_URL_RE.test(u)), ones = need.filter(u => !IMG_URL_RE.test(u));
+        const next = () => ones.length ? [ones.shift()] : imgs.splice(0, job.badBundle < 2 ? size : 1);
         const worker = async () => {
-          while (next < need.length && !job.stop) {
-            const r = await fetchRetry(need[next++], job);
-            if (r.auth || r.full) { why = r.auth ? 'auth' : 'full'; job.stop = true; }
-            else if (r.ok) job.done++; else if (!job.stop) fail++;
+          for (let urls; !job.stop && (urls = next()).length;) {
+            const r = await offlineFetch(bookId, urls, job);
+            if ((r.auth || r.full || r.net) && !job.stop) { why = (r.auth ? 'auth' : r.full ? 'full' : 'net'); job.stop = true; }
+            if (r.fail && !job.stop) fail++;
+            if (r.more) imgs.push(...r.more);
+            if (r.ones) ones.push(...r.ones);
             const p = document.getElementById('offline-progress');
             if (p) p.textContent = offJobText();
           }
         };
-        await Promise.all(Array.from({ length: 6 }, () => worker()));
+        await Promise.all(Array.from({ length: imgs.length ? 4 : 6 }, () => worker()));
         if (why === 'auth') msg = '로그인이 만료되었습니다. 다시 로그인한 뒤 눌러 주세요.';
         else if (why === 'full') msg = '기기 저장 공간이 부족합니다. 쓰지 않는 교재를 삭제한 뒤 이어받기를 눌러 주세요.';
+        else if (why === 'net') msg = auto ? '' : '인터넷이 끊겨 잠시 멈췄습니다. 앱을 열어 두면 연결될 때 자동으로 이어받습니다.';
         else if (fail) msg = `일부(${fail}개)를 저장하지 못했습니다. 이어받기를 누르면 남은 것만 받습니다.`;
         else { bad = false; msg = job.done < job.total ? '저장을 중지했습니다. 이어받기를 누르면 남은 것만 받습니다.' : `${b.title} 저장을 마쳤습니다.`; }
-      } catch (_) { msg = '오프라인 저장을 하지 못했습니다. 잠시 뒤 다시 시도해 주세요.'; }
-      finally { offJob = null; }
+        if (why !== 'net') LS.del(OFF_JOB);
+      } catch (_) { msg = auto ? '' : '오프라인 저장을 하지 못했습니다. 잠시 뒤 다시 시도합니다.'; }
+      finally { offJob = null; if (job.lock) job.lock.release().catch(() => {}); }
       await updateOfflineStatus();
-      showToast(msg, bad);
+      if (msg) showToast(msg, bad);
     }
     async function offlineDeleteBook(bookId) {
       const b = offBooks().find(x => x.id === bookId);
@@ -2556,6 +2603,7 @@
       const ok = await showConfirmModal({ title: '저장한 교재 삭제', message: `${b.title}\n이 기기에 저장한 문제·해설 파일만 지웁니다. 형광펜·오답노트·메모는 그대로이고, 언제든 다시 저장할 수 있습니다.`, confirmText: '삭제', danger: true });
       if (!ok || offJob) return;
       try {
+        if (LS.get(OFF_JOB) === bookId) LS.del(OFF_JOB);
         const cache = await caches.open(OFF_CACHE);
         const paths = new Set((await offlineUrls(b)).files.map(u => new URL(offAbs(u)).pathname));
         for (const r of await cache.keys()) if (paths.has(new URL(r.url).pathname)) await cache.delete(r);
@@ -3205,6 +3253,8 @@
       if (/^[①-⑤]$/.test(a)) return { m: 'mc', key: a };
       if (it.is_choice && /^[1-5]$/.test(a)) return { m: 'mc', key: CIRC[Number(a) - 1] };
       if (/^-?\d+$/.test(a)) return { m: 'num', key: String(parseInt(a, 10)) };
+      const f = ansText(a).replace(/[−–﹣－]/g, '-').replace(/^\((-\d+)\)/, '$1');   // \dfrac{-3}{2} → -3/2
+      if (f.includes('/') && numVal(f)) return { m: 'num', key: f };
       const l = letterAns(a);
       return l ? { m: 'num', key: l } : { m: 'self', key: '' };   // 글자 답도 주관식 입력(num)으로 채점
     }
@@ -3215,15 +3265,22 @@
       const t = String(s || '').normalize('NFC').toLowerCase().replace(/[ㄳ-ㅄ]/g, c => JAMO2[c] || c).replace(/[\s,.·ㆍ、()$]/g, '');
       return LETTERS.some(l => [...t].every(c => l.includes(c))) ? t : '';
     }
-    // 주관식 답이 맞는지 (채점하기·오답노트 복습 공통)
+    // 정수·분수(3/2)·대분수(1 1/2)를 [분자, 분모]로. 그 밖의 글이면 null
+    function numVal(s) {
+      const m = /^(-?)\s*(?:(\d+)\s+)?(\d+)(?:\s*[/／⁄]\s*(\d+))?$/.exec(s); if (!m || (m[2] && !m[4])) return null;
+      const d = BigInt(m[4] || 1), n = BigInt(m[2] || 0) * d + BigInt(m[3]);
+      return d ? [m[1] ? -n : n, d] : null;
+    }
+    // 주관식 답이 맞는지 (채점하기·오답노트 복습 공통). 약분하지 않은 분수도 값이 같으면 맞음
     // shortcut: 정답이 가나다 순이면 고른 순서는 따지지 않는다. "순서대로 나열" 문항의 정답이 마침 가나다 순이면 순서가 틀려도 맞음이 된다. 그런 문항이 많아지면 교재에 순서 표시를 둔다.
     function numOk(my, key) {
       const v = String(my || '').trim().replace(/[−–﹣－]/g, '-');
-      if (/^-?\d+$/.test(key)) return /^-?\d+$/.test(v) && String(parseInt(v, 10)) === key;
+      const k = numVal(key), x = numVal(v);
+      if (k) return !!x && x[0] * k[1] === k[0] * x[1];
       const l = letterAns(v), sort = (x) => [...x].sort().join('');
       return !!l && (l === key || (sort(key) === key && sort(l) === key));
     }
-    const numHint = (key) => /\d/.test(key) ? '숫자 입력' : '예: ' + (/[a-e]/.test(key) ? 'abcd' : /[ㄱ-ㅎ]/.test(key) ? 'ㄱㄴㄷ' : '가나다');
+    const numHint = (key) => key.includes('/') ? '예: 1/3' : /\d/.test(key) ? '숫자 입력' : '예: ' + (/[a-e]/.test(key) ? 'abcd' : /[ㄱ-ㅎ]/.test(key) ? 'ㄱㄴㄷ' : '가나다');
     // 저장된 정답의 수식 표기(LaTeX)를 읽을 수 있는 글자로 바꿉니다. 예: \dfrac{15}{16} → 15/16, 3\sqrt{3} → 3√3
     function ansText(s) {
       const M = { pm: '±', leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠', times: '×', cdot: '·', cdots: '⋯', pi: 'π', theta: 'θ', alpha: 'α', beta: 'β', angle: '∠', mid: '|', sum: 'Σ', infty: '∞' };
@@ -3291,7 +3348,7 @@
     }
     function gradeDraftSave() {
       if (!G || G.phase !== 'sheet') return;
-      LS.set(gDraftKey(), JSON.stringify({ book: G.bookId, ids: G.rows.map(r => r.id), ans: G.ans, range: G.rangeText }));
+      LS.set(gDraftKey(), JSON.stringify({ book: G.bookId, ids: G.rows.map(r => r.id), ans: G.ans, all: G.bulkAll, range: G.rangeText }));
     }
     function gradeStatsOf(items) {
       const o = items.filter(i => i.r === 'o').length, x = items.filter(i => i.r === 'x').length;
@@ -3381,7 +3438,7 @@
       if (!c.length) return '조건에 맞는 문항이 없습니다.';
       const ks = c.map(gradeKey);
       const mc = ks.filter(k => k.m === 'mc').length, nm = ks.filter(k => k.m === 'num').length, sf = ks.filter(k => k.m === 'self').length;
-      return `선택된 문항 <b>${c.length}</b>개 · 객관식 ${mc} · 주관식 ${nm} · 직접 채점 ${sf}` + (sf === c.length ? '<br><span class="text-amber-700 font-semibold">자동으로 채점할 수 있는 정답(객관식 번호·정수·ㄱㄴㄷ)이 등록되지 않은 문항들입니다. 모두 해설을 보고 직접 채점합니다.</span>' : '') + (c.length > GRADE_CAP ? `<br><span class="text-amber-700 font-semibold">한 번에 최대 ${GRADE_CAP}문항까지 채점합니다. 앞쪽 ${GRADE_CAP}문항으로 만들어집니다. 번호 범위를 나누어 쓰세요.</span>` : '');
+      return `선택된 문항 <b>${c.length}</b>개 · 객관식 ${mc} · 주관식 ${nm} · 직접 채점 ${sf}` + (sf === c.length ? '<br><span class="text-amber-700 font-semibold">자동으로 채점할 수 있는 정답(객관식 번호·정수·분수·ㄱㄴㄷ)이 등록되지 않은 문항들입니다. 모두 해설을 보고 직접 채점합니다.</span>' : '') + (c.length > GRADE_CAP ? `<br><span class="text-amber-700 font-semibold">한 번에 최대 ${GRADE_CAP}문항까지 채점합니다. 앞쪽 ${GRADE_CAP}문항으로 만들어집니다. 번호 범위를 나누어 쓰세요.</span>` : '');
     }
     function gradeRowHtml(r) {
       const a = G.ans[r.id] || '';
@@ -3394,12 +3451,42 @@
         <div class="flex items-center gap-2 flex-wrap">${inp}</div>
       </div>`;
     }
-    // ---- 번호로 입력하기: 객관식 답을 5314 처럼 이어 쓰면 아래 OMR 에 차례로 표시 (0 = 비움) ----
-    const mcRows = () => G.rows.filter(r => r.m === 'mc');
-    const bulkText = () => mcRows().map(r => CIRC.indexOf(G.ans[r.id]) + 1).join('').replace(/0+$/, '');
-    function bulkHint(v, warn) {
-      const rows = mcRows(), next = rows[v.length];
-      return (warn ? `<b class="text-rose-600">${warn}</b><br>` : '') + `객관식 ${rows.length}문항 중 <b>${v.length}</b>번째까지 입력 · ` + (next ? `다음은 <b>${escapeHtml(next.label)}</b>` : '모두 입력했습니다');
+    // ---- 답안 이어 쓰기: 5314 는 객관식만 차례로(0 = 비움), 쉼표나 글자가 있으면 5,ㄱㄴ,12 처럼 주관식까지 문항마다 하나씩 ----
+    const mcRows = () => G.rows.filter(r => r.m === 'mc'), autoRows = () => G.rows.filter(r => r.m !== 'self');
+    function bulkParse(text) {
+      const mc = mcRows(), auto = autoRows(), all = auto.length > mc.length && (!mc.length || /[^\d\s]/.test(text.normalize('NFKC')));
+      const rows = all ? auto : mc, ans = {}; let warn = '', n, over;
+      if (all) {
+        const t = text.split(/,\s*\n|[,，、\n]/);
+        n = Math.min(t[t.length - 1].trim() ? t.length : t.length - 1, rows.length); over = t.slice(rows.length).filter(x => x.trim()).length;
+        rows.forEach((r, i) => {
+          const a = (t[i] || '').trim(), d = a.normalize('NFKC');
+          ans[r.id] = r.m !== 'mc' ? a : /^[1-5]$/.test(d) ? CIRC[d - 1] : '';
+          if (r.m === 'mc' && !warn && d && d !== '0' && !ans[r.id]) warn = `${escapeHtml(r.label)}은 객관식이라 1~5 중 하나만 쓸 수 있어 비워 두었습니다. 쉼표를 쓰면 주관식까지 문항마다 하나씩 쓰세요.`;
+        });
+      } else {
+        const t = text.normalize('NFKC').replace(/\D/g, ''), bad = t.slice(0, rows.length).search(/[6-9]/);
+        text = t.slice(0, rows.length).replace(/[6-9]/g, '0'); n = text.length; over = t.length - n;
+        rows.forEach((r, i) => { ans[r.id] = text[i] > 0 ? CIRC[text[i] - 1] : ''; });
+        if (bad >= 0) warn = `${escapeHtml(rows[bad].label)}의 ${t[bad]}번은 없는 번호라 비워 두었습니다.`;
+      }
+      if (!warn && over) warn = `${all ? '문항' : '객관식'}보다 ${over}개 더 입력해 뒤의 ${all ? '답' : '번호'}은 뺐습니다.`.replace('번호은', '번호는');
+      return { all, rows, ans, n, warn, text };
+    }
+    function bulkText() {
+      if (mcRows().length && !G.bulkAll) return mcRows().map(r => CIRC.indexOf(G.ans[r.id]) + 1).join('').replace(/0+$/, '');
+      const rows = autoRows(), t = rows.map(r => r.m === 'mc' ? CIRC.indexOf(G.ans[r.id]) + 1 || '' : String(G.ans[r.id] || '').replace(/[,，、]/g, ' ').trim().replace(/\s+/g, r.key.includes('/') ? ' ' : ''));
+      while (t.length && t[t.length - 1] === '') t.pop();
+      return t.join(',') + (t.length && t.length < rows.length ? ',' : '');
+    }
+    function bulkHint(p) {
+      const next = p.rows[p.n];
+      return (p.warn ? `<b class="text-rose-600">${p.warn}</b><br>` : '') + `${p.all ? '전체' : '객관식'} ${p.rows.length}문항 중 <b>${p.n}</b>번째까지 입력 · ` + (next ? `다음은 <b>${escapeHtml(next.label)}</b>` : '모두 입력했습니다');
+    }
+    // 아래 채점표에서 고친 답을 입력 창에도 반영
+    function bulkSync() {
+      const el = document.getElementById('g-bulk'); if (!el) return;
+      el.value = el._old = bulkText(); document.getElementById('g-bulk-hint').innerHTML = bulkHint(bulkParse(el.value));
     }
     function paintMc(id) {
       document.querySelectorAll(`[data-g-mc="${CSS.escape(id)}"]`).forEach(b => {
@@ -3408,30 +3495,42 @@
       });
     }
     function bulkInput(el) {
-      const rows = mcRows(), t = el.value.normalize('NFKC').replace(/\D/g, ''), v = t.slice(0, rows.length).replace(/[6-9]/g, '0');
-      const bad = t.slice(0, rows.length).search(/[6-9]/);
-      const warn = bad >= 0 ? `${escapeHtml(rows[bad].label)}의 ${t[bad]}번은 없는 번호라 비워 두었습니다.` : t.length > rows.length ? `객관식보다 ${t.length - rows.length}개 더 입력해 뒤의 번호는 뺐습니다.` : '';
-      if (el.value !== v) el.value = v;
-      rows.forEach((r, i) => { const a = v[i] > 0 ? CIRC[v[i] - 1] : ''; if ((G.ans[r.id] || '') !== a) { G.ans[r.id] = a; paintMc(r.id); } });
-      document.getElementById('g-bulk-hint').innerHTML = bulkHint(v, warn);
+      const p = bulkParse(el.value), old = bulkParse(el._old || '').ans;
+      if (el.value !== p.text) el.value = p.text;
+      el._old = p.text; G.bulkAll = p.all;
+      // 입력 창에서 바뀐 문항만 고친다. 아래 칸에 따로 써 둔 주관식 답을 지우지 않기 위해서
+      autoRows().forEach(r => {
+        const a = p.ans[r.id] || ''; if (a === (old[r.id] || '')) return;
+        G.ans[r.id] = a;
+        if (r.m === 'mc') paintMc(r.id); else document.querySelector(`[data-g-num="${CSS.escape(r.id)}"]`).value = a;
+      });
+      document.getElementById('g-bulk-hint').innerHTML = bulkHint(p);
       gradeCountAnswered(); gradeDraftSave();
     }
     function renderGradeSheet() {
-      const auto = G.rows.filter(r => r.m !== 'self').length;
+      const auto = autoRows().length, mcN = mcRows().length, both = mcN && mcN < auto;
       return `
         <div class="p-4 space-y-3 pb-32" id="g-root">
           <div class="flex items-center justify-between">
             <div><h1 class="text-lg font-extrabold text-gray-900">${escapeHtml(bookTitleOf(G.bookId))}</h1><div class="text-xs text-gray-500">${escapeHtml(G.rangeText)} · ${G.rows.length}문항</div></div>
             <button type="button" data-g-back class="text-xs font-bold text-gray-500 px-2 py-1">← 설정</button>
           </div>
-          <div class="text-xs text-gray-500 bg-white rounded-xl p-3 card-shadow">객관식은 번호를 누르고, 주관식은 정수나 <b>ㄱㄴㄷ · 가나다 · abcd</b>를 입력하세요. 기호는 쉼표 없이 이어 써도 됩니다. <b>직접 채점</b> 문항(증명·서술형 등)은 제출 후 해설을 보고 스스로 맞음/틀림을 표시합니다. 풀던 내용은 자동으로 임시 저장됩니다.</div>
-          ${mcRows().length ? `<div class="bg-white rounded-2xl p-4 card-shadow space-y-2">
+          <div class="text-xs text-gray-500 bg-white rounded-xl p-3 card-shadow">객관식은 번호를 누르고, 주관식은 정수나 분수(<b>1/3</b>), <b>ㄱㄴㄷ · 가나다 · abcd</b>를 입력하세요. 기호는 쉼표 없이 이어 써도 됩니다. 다음 문제도 주관식이면 <b>엔터</b>로 넘어갑니다. <b>직접 채점</b> 문항(루트·식·증명·서술형 등)은 제출 후 해설을 보고 스스로 맞음/틀림을 표시합니다. 풀던 내용은 자동으로 임시 저장됩니다.</div>
+          ${auto ? `<div class="bg-white rounded-2xl p-4 card-shadow space-y-2">
             <label for="g-bulk" class="text-sm font-bold text-gray-900 block">번호 입력으로 답안 입력하기</label>
-            <div class="text-xs text-gray-500">객관식 답만 문항 순서대로 이어 쓰세요. 예: 5번, 3번, 1번, 4번이면 <b>5314</b>. 비워 둘 문항은 <b>0</b>을 쓰고, 주관식과 직접 채점 문항은 건너뜁니다.</div>
-            <textarea id="g-bulk" rows="2" inputmode="numeric" autocomplete="off" placeholder="5314…" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-lg font-bold outline-none" style="letter-spacing:.25em;resize:vertical">${bulkText()}</textarea>
-            <div id="g-bulk-hint" class="text-xs text-gray-600" aria-live="polite">${bulkHint(bulkText())}</div>
+            <ul class="text-xs text-gray-600 space-y-1" data-g-howto>${[
+              mcN && '<b>5314</b> : 숫자만 이어 쓰면 <b>객관식에만</b> 차례로 들어갑니다. 비울 문항은 <b>0</b>을 쓰세요.',
+              both && '<b>5,ㄱㄴ,12,3</b> : 쉼표로 나누면 <b>주관식까지</b> 문항마다 하나씩 들어갑니다. 객관식만 쓸 때는 쉼표를 넣지 마세요.',
+              !mcN && '<b>12,ㄱㄴ,-3</b> : 문항마다 쉼표로 나눠 쓰세요.',
+              mcN < auto && '<b>5,,12</b> : 쉼표 사이를 비우면 그 문항은 비워 둡니다.',
+              mcN < auto && '분수는 빗금으로 <b>1/3</b>, 음수는 <b>-3/2</b>, 대분수는 한 칸 띄워 <b>1 1/2</b>처럼 쓰세요. 약분하지 않아도 값이 같으면 맞습니다.',
+              mcN < auto && '<b>ㄱㄴㄷ</b>은 붙여 쓰세요. ㄱ,ㄴ으로 쓰면 두 문항의 답이 됩니다.',
+              auto < G.rows.length && '직접 채점 문항(루트·식·서술형 등)은 건너뜁니다.'
+            ].filter(Boolean).map(x => `<li>· ${x}</li>`).join('')}</ul>
+            <textarea id="g-bulk" rows="2" inputmode="${mcN < auto ? 'text' : 'numeric'}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${both ? '5314… 또는 5,ㄱㄴ,12…' : mcN ? '5314…' : '12,ㄱㄴ…'}" class="w-full px-3 py-2 rounded-xl border border-gray-300 text-lg font-bold outline-none" style="letter-spacing:.15em;resize:vertical">${escapeHtml(bulkText())}</textarea>
+            <div id="g-bulk-hint" class="text-xs text-gray-600" aria-live="polite">${bulkHint(bulkParse(bulkText()))}</div>
           </div>
-          <h2 class="text-sm font-bold text-gray-900 pt-1">OMR 마킹으로 채점하기</h2>` : ''}
+          ${mcN ? '<h2 class="text-sm font-bold text-gray-900 pt-1">OMR 마킹으로 채점하기</h2>' : ''}` : ''}
           <div class="bg-white rounded-2xl card-shadow divide-y divide-gray-100 overflow-hidden">${G.rows.map(gradeRowHtml).join('')}</div>
         </div>
         <div class="fixed left-1/2 -translate-x-1/2 w-full max-w-[600px] px-3 z-30" style="bottom:${TABLET ? 12 : 76}px">
@@ -3566,15 +3665,22 @@
       const bk = document.getElementById('g-book');
       if (bk) bk.onchange = async () => { G.units = new Set(); prefs.bookId = bk.value; savePrefs(); await loadAppData(); gradeRerender(); };
       ['g-from', 'g-to'].forEach(id => { const el = document.getElementById(id); if (el) el.oninput = () => { G[id === 'g-from' ? 'from' : 'to'] = el.value.replace(/[^0-9]/g, ''); if (el.value !== G[id === 'g-from' ? 'from' : 'to']) el.value = G[id === 'g-from' ? 'from' : 'to']; document.getElementById('g-sum').innerHTML = gradeSummaryHtml(); }; });
-      if (root) root.querySelectorAll('[data-g-num]').forEach(el => el.oninput = () => { G.ans[el.dataset.gNum] = el.value; gradeCountAnswered(); gradeDraftSave(); });
-      const bulk = document.getElementById('g-bulk'); if (bulk) bulk.oninput = () => bulkInput(bulk);
+      if (root) root.querySelectorAll('[data-g-num]').forEach(el => el.oninput = () => { G.ans[el.dataset.gNum] = el.value; if (G.bulkAll || !mcRows().length) bulkSync(); gradeCountAnswered(); gradeDraftSave(); });
+      // 엔터: 다음 문제가 주관식이면 그 칸으로, 객관식이면 그대로 (입력 칸이 없는 직접 채점 행은 건너뜀). 한글을 조합하는 중의 엔터는 글자 확정이라 넘어가지 않음
+      if (root) root.querySelectorAll('[data-g-num]').forEach(el => el.onkeydown = (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return;
+        e.preventDefault();
+        const rows = G.rows.filter(r => r.m !== 'self'), r = rows[rows.findIndex(x => x.id === el.dataset.gNum) + 1];
+        const next = r && root.querySelector(`[data-g-num="${CSS.escape(r.id)}"]`); if (next) { next.focus({ preventScroll: true }); next.scrollIntoView({ block: 'center' }); }
+      });
+      const bulk = document.getElementById('g-bulk'); if (bulk) { bulk._old = bulk.value; bulk.oninput = () => bulkInput(bulk); }
       const submit = document.getElementById('g-submit'); if (submit) submit.onclick = gradeSubmit;
       const start = document.getElementById('g-start');
       if (start) start.onclick = () => {
         const c = gradeCandidates().slice(0, GRADE_CAP);
         if (!c.length) { showToast('조건에 맞는 문항이 없습니다.', true); return; }
         G.rows = c.map(it => ({ id: it.id, label: it.label || it.id, ...gradeKey(it) }));
-        G.ans = {}; G.bookId = prefs.bookId; G.rangeText = gradeRangeText(); G.phase = 'sheet';
+        G.ans = {}; G.bulkAll = false; G.bookId = prefs.bookId; G.rangeText = gradeRangeText(); G.phase = 'sheet';
         gradeDraftSave(); window.scrollTo(0, 0); gradeRerender();
       };
       const app = document.getElementById('app');
@@ -3587,7 +3693,7 @@
           const id = mc.dataset.gMc, v = mc.dataset.v;
           G.ans[id] = G.ans[id] === v ? '' : v;
           paintMc(id);
-          const bulk = document.getElementById('g-bulk'); if (bulk) { bulk.value = bulkText(); document.getElementById('g-bulk-hint').innerHTML = bulkHint(bulk.value); }
+          bulkSync();
           gradeCountAnswered(); gradeDraftSave(); return;
         }
         if (t.closest('[data-g-back]')) {
@@ -3600,7 +3706,7 @@
           const map = new Map(currentBookItems.map(i => [i.id, i]));
           const rows = d.ids.map(id => map.get(id)).filter(Boolean).map(it => ({ id: it.id, label: it.label || it.id, ...gradeKey(it) }));
           if (!rows.length) { showToast('임시 저장된 문항을 찾지 못했습니다.', true); return; }
-          G.rows = rows; G.ans = d.ans || {}; G.bookId = prefs.bookId; G.rangeText = d.range || ''; G.phase = 'sheet'; window.scrollTo(0, 0); gradeRerender(); return;
+          G.rows = rows; G.ans = d.ans || {}; G.bulkAll = !!d.all; G.bookId = prefs.bookId; G.rangeText = d.range || ''; G.phase = 'sheet'; window.scrollTo(0, 0); gradeRerender(); return;
         }
         if (t.closest('[data-g-dropdraft]')) { LS.del(gDraftKey()); gradeRerender(); return; }
         if (t.closest('[data-g-reset]')) { G = { phase: 'setup', units: new Set(), from: '', to: '' }; gradeRerender(); return; }
@@ -3748,7 +3854,7 @@
       const [probUrl, explUrl] = await Promise.all([getImageUrl(prefs.bookId, 'prob', item.id), item.has_expl ? getImageUrl(prefs.bookId, 'expl', item.id) : null]);
       const rvExplBoxes = item.has_expl ? await explBoxesFor(prefs.bookId, item.id, state.hl && state.hl.expl) : [];
       if (currentRoute !== route || !currentUser) return;
-      // 채점하기와 같은 규칙: 객관식·정수·보기 기호(ㄱㄴㄷ)만 자동 채점하고, 분수·식·서술형은 정답을 보고 스스로 채점합니다.
+      // 채점하기와 같은 규칙: 객관식·정수·분수·보기 기호(ㄱㄴㄷ)만 자동 채점하고, 루트·식·서술형은 정답을 보고 스스로 채점합니다.
       const rvKey = gradeKey(item), hasAnswer = rvKey.m !== 'self';
       const wl = getWrongLists().list; const wi = wl.findIndex(x => x.s.item_id === item.id);
       const prevW = wi > 0 ? wl[wi - 1] : null;
@@ -3788,7 +3894,7 @@
                 </div>
               ` : `
                 <form id="rv-form" class="flex gap-2">
-                  <input id="rv-input" type="text" autocomplete="off" autocapitalize="off" placeholder="${rvKey.key && !/\d/.test(rvKey.key) ? numHint(rvKey.key) : '정답 입력'}" class="flex-1 px-3.5 py-2.5 rounded-xl border text-sm outline-none" required />
+                  <input id="rv-input" type="text" autocomplete="off" autocapitalize="off" placeholder="${rvKey.key && !/^-?\d+$/.test(rvKey.key) ? numHint(rvKey.key) : '정답 입력'}" class="flex-1 px-3.5 py-2.5 rounded-xl border text-sm outline-none" required />
                   <button type="submit" class="px-5 py-2.5 rounded-xl bg-brand-600 text-white text-sm font-bold">채점</button>
                 </form>
               `}
