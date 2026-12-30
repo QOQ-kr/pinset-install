@@ -734,6 +734,8 @@
      *************************************************************************/
     let BOOT_ERR = '', BOOT_MSG = '';
     let OFFLINE = false;
+    let SAVED = false;      // 교재를 서버 대신 이 기기의 저장본에서 읽는 중 (openSaved)
+    let CHECKING = false;   // 저장본으로 먼저 열고 서버를 확인하는 중
     const NAMES = {};
     const QMAP = new Map();   // 내가 보낸 질문: `${book}__${item}` -> {status, reply, ...}
     const QCACHE = new Map(); // 관리자: 받은 질문 id -> row
@@ -776,6 +778,7 @@
       currentUser = null; BOOT_ERR = ''; BOOT_MSG = ''; OFFLINE = false;
       try {
         const c = loadJSON(ME_KEY, null), saved = !!(c && c.id);   // 이 기기에 로그인한 적이 있으면 오래 기다리지 않고 저장된 화면으로 연다
+        if (saved && await openSaved(c)) { checkSaved(c); return; }
         try {
           const r = await api('GET', '/api/me', undefined, { noAuthRedirect: true, wait: saved ? 4000 : 20000 });
           currentUser = { ...r.user, login: r.user.username };
@@ -792,6 +795,48 @@
       } catch (e) {
         console.error(e);
         currentUser = null; BOOT_ERR = 'error'; BOOT_MSG = String((e && e.message) || e);
+      }
+    }
+    // 이 기기에 저장된 교재·기록만으로 바로 연다. 하나라도 없으면 false (서버에서 받아 연다)
+    async function openSaved(c) {
+      const bid = prefs.bookId;
+      currentUser = { ...c, login: c.username };
+      if (window.caches && bid && LS.get('pk_booksmeta') && LS.get(stKey())) {
+        OFFLINE = SAVED = true;
+        try { await loadAppData(); } catch (_) {} finally { SAVED = false; }
+        if (currentUser && prefs.bookId === bid && currentBookItems.length) { NAMES[currentUser.id] = currentUser.name; return true; }
+      }
+      currentUser = null; OFFLINE = false; prefs.bookId = bid; dropBooks();
+      return false;
+    }
+    // 저장본으로 연 뒤 로그인·교재·기록을 서버와 맞춘다. 연결이 안 되면 OFFLINE 인 채로 두고 refreshStates 가 이어받는다.
+    async function checkSaved(c) {
+      CHECKING = true;
+      const same = () => currentUser && currentUser.id === c.id, look = () => JSON.stringify([currentUser && currentUser.name, books, currentBookItems.length, [...userStates]]), old = look();
+      const before = currentBookItems; let changed = false;
+      try {
+        const bid = prefs.bookId, hb = HOSTED_BOOKS.find(b => b.id === bid), url = hb ? hb.dir + '/data.json' : itemsUrl(bid);
+        const kept = async (u) => (await caches.match(u)).json(), was = JSON.stringify([await kept('books.json'), loadJSON('pk_booksmeta', null), await kept(url)]);
+        const fresh = Promise.all([fetch('books.json', { cache: 'no-cache' }).then(r => r.json()), api('GET', '/api/books'), hb ? fetch(url).then(r => r.json()) : api('GET', url)]).catch(() => null);
+        const r = await api('GET', '/api/me', undefined, { wait: 20000 });   // 로그인이 끊겼으면 api() 가 로그인 화면으로 보낸다
+        if (!same()) return;
+        if (r.user.id !== c.id) { LS.del(ME_KEY); location.reload(); return; }
+        Object.assign(currentUser, r.user, { login: r.user.username }); NAMES[c.id] = r.user.name; LS.set(ME_KEY, JSON.stringify(r.user));
+        _loadedAt = 0;
+        const [now] = await Promise.all([fresh, refreshStates()]);
+        if (!same()) return;
+        if (now && JSON.stringify(now) !== was) {
+          dropBooks(); await loadBooks(); changed = true;
+          if (prefs.bookId !== bid) await loadAppData();   // 보던 교재가 없어져 다른 교재로 바뀜
+        }
+        window.dispatchEvent(new Event('online'));
+      } catch (_) {}
+      finally {
+        CHECKING = false;
+        // 아무것도 쓰고 있지 않을 때, 홈이거나 보고 있는 문항이 바뀌었으면 다시 그린다
+        const el = document.activeElement, busy = (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || !document.getElementById('modal-container').classList.contains('hidden');
+        const open = currentRoute.startsWith('/p/') && decodeURIComponent(currentRoute.slice(3)), one = (list) => JSON.stringify(list.find(i => i.id === open));
+        if (same() && !busy && (open ? one(before) !== one(currentBookItems) : /^\/?$/.test(currentRoute) && (changed || OFFLINE || look() !== old))) render();
       }
     }
     async function doLogin(username, password) {
@@ -1082,16 +1127,18 @@
     const HOSTED_ITEMS = {};
     const BOOK_ITEMS = {};
     const BOOK_MAPS = {};
+    const itemsUrl = (id) => `/api/books/${encodeURIComponent(id)}/items`;
+    function dropBooks() { HOSTED_LOADED = false; [HOSTED_ITEMS, BOOK_ITEMS, BOOK_MAPS].forEach(o => Object.keys(o).forEach(k => delete o[k])); }
     async function loadHosted() {
       if (HOSTED_LOADED) return;
       try {
-        const r = await fetch('books.json', { cache: 'no-cache' });
+        const r = SAVED ? await caches.match('books.json') : await fetch('books.json', { cache: 'no-cache' });
         if (r.ok) { HOSTED_BOOKS = ((await r.json()).books) || []; HOSTED_LOADED = true; }
       } catch (_) { HOSTED_BOOKS = []; }
     }
     async function loadHostedItems(b) {
       if (HOSTED_ITEMS[b.id]) return HOSTED_ITEMS[b.id];
-      const res = await fetch(b.dir + '/data.json');
+      const res = SAVED ? await caches.match(b.dir + '/data.json') : await fetch(b.dir + '/data.json');
       if (!res.ok) throw new Error('book');
       const rows = await res.json();
       HOSTED_ITEMS[b.id] = rows.map((r, i) => {
@@ -1113,6 +1160,7 @@
     }
     async function loadCloudBooks() {
       try {
+        if (SAVED) throw 0;   // 아래 저장본으로
         const r = await api('GET', '/api/books');
         CLOUD_BOOKS = r.books.map(b => ({ ...b, cloud: true }));
         HIDDEN = new Set(r.hidden || []); REMOVED = new Set(r.removed || []); XOV = r.xov || {};
@@ -1127,7 +1175,7 @@
       const hb = HOSTED_BOOKS.find(b => b.id === bookId);
       if (hb) return loadHostedItems(hb);
       if (BOOK_ITEMS[bookId]) return BOOK_ITEMS[bookId];
-      const rows = await api('GET', `/api/books/${encodeURIComponent(bookId)}/items`);
+      const rows = SAVED ? await (await caches.match(itemsUrl(bookId))).json() : await api('GET', itemsUrl(bookId));
       BOOK_ITEMS[bookId] = rows.map((o, i) => ({ key: `${bookId}::${o.id}`, book_id: bookId, id: o.id, unit: o.unit, kind: o.kind, no: o.no, label: o.id, answer: String(o.answer ?? ''), answer_raw: o.answer_raw || '', is_choice: !!o.is_choice, source: o.source, points: o.points, has_prob: !!o.hp, has_expl: !!o.he, ef: o.ef === 'pdf' ? 'pdf' : '', ev: o.ev || 0, pf: o.pf === 'pdf' ? 'pdf' : '', pv: o.pv || 0, pn: o.pn || '', en: o.en || '', ord: i + 1, srv: 1 }));
       return BOOK_ITEMS[bookId];
     }
@@ -1136,20 +1184,23 @@
       if (!BOOK_MAPS[bookId] || BOOK_MAPS[bookId].size !== list.length) BOOK_MAPS[bookId] = new Map(list.map(i => [i.id, i]));
       return BOOK_MAPS[bookId].get(itemId) || null;
     }
-    async function loadAppData() {
-      await loadHosted();
-      await loadCloudBooks();
+    async function loadBooks() {
+      // 지난번에 보던 교재의 문항은 교재 목록이 오기를 기다리지 않고 함께 받는다
+      const early = (loadJSON('pk_booksmeta', {}).books || []).some(b => b.id === prefs.bookId) ? getBookItems(prefs.bookId).catch(() => {}) : null;
+      await Promise.all([loadHosted(), loadCloudBooks(), early]);
       books = [...HOSTED_BOOKS, ...CLOUD_BOOKS].filter(bookShown);
       if (!books.some(b => b.id === prefs.bookId)) prefs.bookId = books[0] ? books[0].id : '';
       try { currentBookItems = prefs.bookId ? await getBookItems(prefs.bookId) : []; }
       catch (_) { prefs.bookId = ''; currentBookItems = []; }
       if (!(getCurrentBook()?.units || []).some(u => u.code === searchUnit)) searchUnit = '';   // 바꾼 교재에 없는 대단원
       ITEM_MAP.clear(); currentBookItems.forEach(i => ITEM_MAP.set(i.id, i));
+    }
+    async function loadAppData() {
+      const st = currentUser && !OFFLINE ? cloudLoadStates() : null;   // 연결이 안 되면 먼저 열고 뒤에서 다시 받는다(refreshStates)
+      await loadBooks(); await st;
       userStates.clear(); STARS.clear();
       if (currentUser) {
-        const list = OFFLINE ? Object.values(loadJSON(stKey(), {})) : await cloudLoadStates();   // 연결이 안 되면 먼저 열고 뒤에서 다시 받는다(refreshStates)
-        STARS.clear();
-        list.forEach(st => { if (st.book_id === prefs.bookId) userStates.set(st.item_id, st); keepStar(st); });
+        Object.values(loadJSON(stKey(), {})).forEach(st => { if (st.book_id === prefs.bookId) userStates.set(st.item_id, st); keepStar(st); });
         refreshMyQuestions();
       }
     }
@@ -2428,7 +2479,7 @@
               ${currentUser.role === 'admin' ? `<button type="button" data-nav="/admin" class="px-3 py-1.5 rounded-lg bg-gray-900 text-white text-xs font-bold cursor-pointer">관리자 화면</button>` : ''}
             </div>
             <div id="offline-card" class="pt-2 border-t border-gray-100 text-[11px] text-gray-500 leading-relaxed"></div>
-            <div class="pt-2 border-t border-gray-100 text-[11px] text-gray-400 leading-relaxed">형광펜·오답노트·메모는 내 계정에 저장되어 다른 기기에서도 이어집니다.${OFFLINE ? ' <b class="text-amber-600">(오프라인 상태 — 연결되면 자동 동기화)</b>' : ''}</div>
+            <div class="pt-2 border-t border-gray-100 text-[11px] text-gray-400 leading-relaxed">형광펜·오답노트·메모는 내 계정에 저장되어 다른 기기에서도 이어집니다.${OFFLINE && !CHECKING ? ' <b class="text-amber-600">(오프라인 상태 — 연결되면 자동 동기화)</b>' : ''}</div>
             ${canPickLayout() ? `<div class="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500"><span class="font-bold">화면 모드</span>
               ${[['auto','자동'],['tablet','태블릿'],['mobile','모바일']].map(([k, l]) => `<button type="button" data-layout="${k}" class="px-2.5 py-1 rounded-lg border font-bold cursor-pointer ${(prefs.layout || 'auto') === k ? 'bg-gray-900 text-white border-gray-900' : 'bg-white text-gray-600 border-gray-200'}">${l}</button>`).join('')}</div>` : ''}
             <div class="flex gap-4 text-xs text-gray-500">
@@ -4965,7 +5016,7 @@
       if (!id || !pw) { err.textContent = '아이디와 비밀번호를 입력하세요.'; return; }
       btn.disabled = true; err.textContent = '';
       try {
-        await doLogin(id, pw);
+        await doLogin(id, pw); LS.del(ME_KEY);
         BOOT_ERR = '';
         await bootCloud();
         navStack = []; currentRoute = '/'; history.replaceState(null, '', location.pathname);

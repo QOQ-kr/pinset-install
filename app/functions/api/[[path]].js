@@ -194,12 +194,11 @@ async function handle({ request, env }) {
 
   // ---- books
   if (p[0] === 'books' && !p[1] && m === 'GET') {
-    const r = await db.prepare('SELECT id, title, scheme, units, cnt, created FROM books ORDER BY created').all();
-    const hs = await db.prepare("SELECT v FROM settings WHERE k = 'hidden'").first();
-    const rs = await db.prepare("SELECT v FROM settings WHERE k = 'removed'").first();
-    const xr = await db.prepare("SELECT k, v FROM settings WHERE k LIKE 'xov:%'").all();
+    // 앱을 열 때마다 부르므로 한 번에 묻는다
+    const [r, set] = await db.batch([db.prepare('SELECT id, title, scheme, units, cnt, created FROM books ORDER BY created'), db.prepare("SELECT k, v FROM settings WHERE k IN ('hidden', 'removed') OR k LIKE 'xov:%'")]);
+    const hs = set.results.find(x => x.k === 'hidden'), rs = set.results.find(x => x.k === 'removed');
     const xov = {};
-    for (const x of xr.results) { try { xov[x.k.slice(4)] = JSON.parse(x.v); } catch (_) {} }
+    for (const x of set.results) if (x.k.startsWith('xov:')) { try { xov[x.k.slice(4)] = JSON.parse(x.v); } catch (_) {} }
     return J({ books: r.results.map(b => ({ id: b.id, title: b.title, scheme: b.scheme, units: JSON.parse(b.units || '[]'), count: b.cnt, created: b.created })), hidden: hs ? JSON.parse(hs.v) : [],
       // '삭제됨' 표시는 사이트 파일에 든 교재용입니다. 같은 코드로 새로 올린 교재까지 가리지 않게 뺍니다.
       removed: (rs ? JSON.parse(rs.v) : []).filter(id => !r.results.some(b => b.id === id)), xov });
